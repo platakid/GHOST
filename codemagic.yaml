@@ -1,8 +1,8 @@
 workflows:
   ghstx-ios:
-    name: GHSTX 0.5.2 - Cellular beta
+    name: GHSTX 0.5.2 - Cellular beta (sim retry)
     instance_type: mac_mini_m2
-    max_build_duration: 35
+    max_build_duration: 50
     environment:
       xcode: latest
     scripts:
@@ -76,27 +76,51 @@ workflows:
                       if not name.startswith("iPhone"): continue
                       rank = priority.index(name) if name in priority else len(priority)
                       choices.append((rank,version,name,d["udid"]))
-              fallback = None
+              degraded = []
               for i,(_,_,name,udid) in enumerate(sorted(choices)[:3]):
                   print("Starting",name,udid,flush=True)
                   try:
                       boot = sim("bootstatus",udid,"-b",timeout=210)
                       (qa / f"boot-{i}.log").write_text(boot)
-                      if "data migration failed" not in boot.lower():
-                          return udid
-                      print("Migration warning; trying another simulator.",flush=True)
-                      if fallback is None: fallback = udid
+                      if "data migration failed" in boot.lower():
+                          degraded.append(udid)
+                          print("Migration warning, prioritizing other devices.",flush=True)
+                      else:
+                          yield udid
                   except (RuntimeError,subprocess.TimeoutExpired) as err:
                       (qa / f"boot-{i}.log").write_text(str(err))
-              if fallback:
-                  print("No clean boot. Both live app checks are still mandatory.",flush=True)
-                  return fallback
+              yield from degraded
+
+          def install():
+              attempted = []
+              last = None
+              for device in choose():
+                  attempted.append(device)
+                  print("Installing GHSTX on",device,"(180s timeout)",flush=True)
+                  try:
+                      sim("install",device,"Simulator/GHSTX.app",timeout=180)
+                      return device
+                  except (subprocess.TimeoutExpired,RuntimeError) as err:
+                      last = err
+                      detail = str(err)
+                      if isinstance(err,subprocess.TimeoutExpired):
+                          detail += "\n" + str(err.output or "")
+                      (qa / f"install-{device}.log").write_text(detail)
+                      print("Installation failed:",detail,flush=True)
+              if len(attempted)==1 and isinstance(last,subprocess.TimeoutExpired):
+                  device = attempted[0]
+                  print("Only one bootable device. Restarting it once.",flush=True)
+                  sim("shutdown",device,timeout=45)
+                  sim("bootstatus",device,"-b",timeout=210)
+                  sim("install",device,"Simulator/GHSTX.app",timeout=180)
+                  return device
+              if last is not None:
+                  raise RuntimeError("Installation failed on all available candidates. See QA/install-*.log") from last
               raise RuntimeError("No available iOS 27 iPhone booted. Inspect QA/boot-*.log and devices.json.")
-          
+
           def check(device):
               results = qa / "results.txt"
               results.write_text("")
-              sim("install",device,"Simulator/GHSTX.app")
               data = Path(sim("get_app_container",device,app,"data").strip())
               for phase,theme in [("first","light"),("restore","dark")]:
                   sim("ui",device,"appearance",theme)
@@ -120,7 +144,7 @@ workflows:
                   print("PASS",phase,theme,flush=True)
           
           def main():
-              device = choose()
+              device = install()
               try:
                   check(device)
               except Exception:
