@@ -1,33 +1,96 @@
 workflows:
   ghost-ios:
-    name: GHOST iPhone • unsigned build
+    name: GHOST 0.2 - iPhone
     instance_type: mac_mini_m2
-    max_build_duration: 20
+    max_build_duration: 35
     environment:
       xcode: latest
     scripts:
-      - name: Validate app metadata and source
+      - name: Validate scene and build iOS 27 simulator app
         script: |
           set -euo pipefail
+          mkdir -p QA
           plutil -lint Info.plist
-          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -sdk "$SDK" -target arm64-apple-ios16.0 -typecheck Ghost.swift
-      - name: Compile native iPhone app
+          python3 - <<'PY'
+          import plistlib
+          p=plistlib.load(open("Info.plist","rb"))
+          assert p["UIApplicationSceneManifest"]["UISceneConfigurations"]["UIWindowSceneSessionRoleApplication"][0]["UISceneDelegateClassName"]=="GhostSceneDelegate"
+          assert p["CFBundleVersion"]=="2"
+          PY
+          APP=Simulator/GHOST.app
+          mkdir -p "$APP"
+          cp Info.plist "$APP/"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleSupportedPlatforms:0 iPhoneSimulator' "$APP/Info.plist"
+          xcrun --sdk macosx swift Icon.swift "$APP"
+          SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          xcrun --sdk iphonesimulator swiftc -swift-version 5 -module-name Ghost -parse-as-library -sdk "$SDK" -target arm64-apple-ios16.0-simulator -O -g -framework UIKit -framework MapKit -framework UniformTypeIdentifiers Ghost.swift -o "$APP/GHOST"
+          codesign --force --sign - "$APP"
+      - name: Launch twice on iOS 27 and verify map and route state
         script: |
           set -euo pipefail
+          xcrun simctl list devices available -j > QA/devices.json
+          UDID=$(python3 - <<'PY'
+          import json
+          devices=json.load(open("QA/devices.json"))["devices"]
+          choices=[]
+          for runtime, models in devices.items():
+              if ".iOS-27-" not in runtime: continue
+              for d in models:
+                  if d["name"].startswith("iPhone"):
+                      choices.append((d["name"]=="iPhone 14",runtime,d["name"]=="iPhone 17",d["udid"]))
+          if not choices: raise SystemExit("No available iOS 27 iPhone simulator. See QA/devices.json.")
+          print(max(choices)[-1])
+          PY
+          )
+          ID=ca.ghost.routestudio
+          diagnose() {
+            xcrun simctl spawn "$UDID" log show --style compact --last 3m --predicate 'process == "GHOST"' > QA/launch.log 2>&1 || true
+            xcrun simctl io "$UDID" screenshot QA/failure.png || true
+            find "$HOME/Library/Logs/DiagnosticReports" -name 'GHOST*.ips' -exec cp {} QA/ \; || true
+          }
+          trap diagnose ERR
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" Simulator/GHOST.app
+          DATA=$(xcrun simctl get_app_container "$UDID" "$ID" data)
+          for phase in first restore; do
+            if [ "$phase" = first ]; then theme=light; else theme=dark; fi
+            xcrun simctl ui "$UDID" appearance "$theme"
+            OUTPUT=$(SIMCTL_CHILD_GHOST_CHECK=1 SIMCTL_CHILD_GHOST_PHASE="$phase" xcrun simctl launch "$UDID" "$ID")
+            echo "$OUTPUT"
+            PID=$(echo "$OUTPUT" | awk 'END {print $NF}')
+            for i in {1..75}; do
+              if [ -f "$DATA/Documents/passed-$phase" ]; then break; fi
+              sleep 1
+            done
+            test -f "$DATA/Documents/passed-$phase"
+            sleep 3
+            kill -0 "$PID"
+            xcrun simctl io "$UDID" screenshot "QA/GHOST-$theme.png"
+            echo "PASS $phase $theme" | tee -a QA/results.txt
+            xcrun simctl terminate "$UDID" "$ID"
+          done
+          trap - ERR
+      - name: Package iPhone build after simulator checks
+        script: |
+          set -euo pipefail
+          grep -q 'PASS first light' QA/results.txt
+          grep -q 'PASS restore dark' QA/results.txt
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           APP=Payload/GHOST.app
           mkdir -p "$APP"
           cp Info.plist "$APP/"
-          xcrun --sdk macosx swift Icon.swift "$APP"
-          xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -sdk "$SDK" -target arm64-apple-ios16.0 -O -framework UIKit -framework MapKit -framework UniformTypeIdentifiers -Xlinker -no_adhoc_codesign Ghost.swift -o "$APP/GHOST"
-          test -x "$APP/GHOST"
+          cp Simulator/GHOST.app/AppIcon*.png "$APP/"
+          xcrun --sdk iphoneos swiftc -swift-version 5 -module-name Ghost -parse-as-library -sdk "$SDK" -target arm64-apple-ios16.0 -O -g -framework UIKit -framework MapKit -framework UniformTypeIdentifiers -Xlinker -no_adhoc_codesign Ghost.swift -o "$APP/GHOST"
           xcrun lipo -verify_arch arm64 "$APP/GHOST"
-          xcrun otool -L "$APP/GHOST"
-          zip -qr GHOST-unsigned.ipa Payload
-          unzip -t GHOST-unsigned.ipa
-          shasum -a 256 GHOST-unsigned.ipa > GHOST.sha256
+          xcrun dwarfdump --uuid "$APP/GHOST" > QA/build-uuid.txt
+          xcrun dsymutil "$APP/GHOST" -o GHOST.dSYM
+          zip -qr GHOST-symbols.zip GHOST.dSYM
+          zip -qr GHOST-0.2-unsigned.ipa Payload
+          unzip -t GHOST-0.2-unsigned.ipa
+          shasum -a 256 GHOST-0.2-unsigned.ipa > GHOST.sha256
     artifacts:
-      - GHOST-unsigned.ipa
+      - GHOST-0.2-unsigned.ipa
       - GHOST.sha256
+      - GHOST-symbols.zip
+      - QA/*
 
