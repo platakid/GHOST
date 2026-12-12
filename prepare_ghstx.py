@@ -1,0 +1,109 @@
+"""Build GHSTX from the verified upstream source tree. AGPL-3.0-only."""
+from pathlib import Path
+import sys,hashlib,plistlib,shutil
+BASE=Path(__file__).resolve().parent
+root=Path(sys.argv[1]).resolve()
+src=root/'TLocation'
+def fingerprint(folder):
+    h=hashlib.sha256()
+    for file in sorted((p for p in folder.rglob('*') if p.is_file() and '.git' not in p.relative_to(folder).parts),key=lambda p:p.relative_to(folder).as_posix()):
+        if file.is_symlink(): raise ValueError('Unexpected link')
+        h.update(file.relative_to(folder).as_posix().encode()+b'\0')
+        h.update(hashlib.sha256(file.read_bytes()).digest())
+    return h.hexdigest()
+digest=fingerprint(root)
+if digest!='93966c8bcec2ded421dc26ce4778a493cd49d1bc2a2cb6832ec392dda24c3f3f':raise RuntimeError('Unexpected upstream files: '+digest)
+def edit(path,changes):
+    txt=path.read_text()
+    for old,new in changes:
+        if txt.count(old)!=1:raise RuntimeError('Source shape changed: '+str(path)+' '+old[:60])
+        txt=txt.replace(old,new)
+    path.write_text('// GHSTX modification, 2026-12-11. AGPL-3.0-only. See NOTICE.md.\n'+txt)
+# Keep the upstream session view mounted, including the location lifecycle.
+# A single SwiftUI window owns both the device services and the GHSTX interface.
+edit(src/'Views/RootView.swift',[
+('struct RootView: View {','''struct RootView: View {
+    @State private var showEngineSetup = false'''),
+('        .sheet(isPresented: $isShowingSettings) {','''        .overlay {
+            ZStack(alignment: .topTrailing) {
+                GHSTXScreen(ready: isReady, configure: {
+                    if isReady { isShowingSettings = true }
+                    else { showEngineSetup = true }
+                })
+                .ignoresSafeArea()
+                .opacity(showEngineSetup ? 0 : 1)
+                .allowsHitTesting(!showEngineSetup)
+                .accessibilityHidden(showEngineSetup)
+                if showEngineSetup {
+                    Button(action: {showEngineSetup = false}) {
+                        Label("GHSTX",systemImage:"chevron.left")
+                            .font(.subheadline.bold())
+                            .padding(.horizontal,14).padding(.vertical,10)
+                            .background(Color.black,in:Capsule()).foregroundStyle(.white)
+                    }.padding(.trailing,16).padding(.top,4)
+                }
+            }
+        }
+        .onChange(of: isReady) { _, ready in
+            if ready {showEngineSetup = false}
+        }
+        .sheet(isPresented: $isShowingSettings) {'''),
+('        .onOpenURL { url in\n            handleURL(url)\n        }','')])
+# Native requests stay inside this process. Return success only from the
+# existing device operation's completion, never on notification delivery.
+anchor='        .onReceive(NotificationCenter.default.publisher(for: .simulateLocationRequested))'
+edit(src/'Views/MapSelectionView.swift',[
+(anchor,'''        .onReceive(NotificationCenter.default.publisher(for: GHSTXCommand.channel)) { notification in
+            guard let command = notification.object as? GHSTXCommand, !command.received else {return}
+            command.received = true
+            guard pairingExists, !isBusy, !isReturningToRealLocation else {
+                command.finish(false)
+                return
+            }
+            if let point = command.point {
+                guard usable(point) else {command.finish(false);return}
+                simulate(at:point, ghstxResult:{command.finish($0)})
+            } else {
+                clear(onFailure:{command.finish(false)},onCleared:{command.finish(true)})
+            }
+        }
+'''+anchor),
+('private func simulate(at target: CLLocationCoordinate2D?) {','private func simulate(at target: CLLocationCoordinate2D?, ghstxResult: ((Bool)->Void)? = nil) {'),
+('operation: { locationUpdateCode(for: coord) }','operation: { locationUpdateCode(for: coord) },\n            onFailure: {ghstxResult?(false)}'),
+('            BackgroundLocationManager.shared.requestStart()','            BackgroundLocationManager.shared.requestStart()\n            ghstxResult?(true)')])
+edit(src/'Views/SettingsView.swift',[('                SigningRenewSection()','                // Signing is handled outside GHSTX.')])
+shutil.copyfile(BASE/'Ghost.swift',src/'GHSTXStudio.swift')
+shutil.copyfile(BASE/'NOTICE.md',root/'NOTICE.md')
+shutil.copyfile(root/'LICENSE',src/'GHSTX-License.txt')
+info=src/'Info.plist'
+d=plistlib.loads(info.read_bytes())
+d.pop('CFBundleURLTypes',None)
+d['CFBundleDisplayName']='GHSTX'
+d['CFBundleName']='GHSTX'
+info.write_bytes(plistlib.dumps(d))
+project=root/'TLocation.xcodeproj/project.pbxproj'
+text=project.read_text()
+assert 'PBXFileSystemSynchronizedRootGroup' in text
+text=text.replace('INFOPLIST_KEY_CFBundleDisplayName = TLocation;', 'INFOPLIST_KEY_CFBundleDisplayName = GHSTX;')
+text=text.replace('PRODUCT_BUNDLE_IDENTIFIER = vn.truongkma.tlocation;', 'PRODUCT_BUNDLE_IDENTIFIER = ca.ghost.routestudio;')
+text=text.replace('SWIFT_VERSION = 5.0;', 'SWIFT_VERSION = 5.0;\n\t\t\t\tOTHER_SWIFT_FLAGS = "$(inherited) -D GHSTX_DEVICE";')
+project.write_text(text)
+
+
+# WireGuard's peer listens only on localhost. Its public profile is not a general VPN.
+(root/'GHSTXLoopback.h').write_text('int start_emotional_damage(const char *bind_addr);\n')
+edit(src/'App/TLocationApp.swift',[('        AppBootstrapper.configure()', '''        let localStatus = "127.0.0.1:51820".withCString { start_emotional_damage($0) }
+        UserDefaults.standard.set(Int(localStatus), forKey:"ghstx.loopbackCode")
+        AppBootstrapper.configure()''')])
+p=src/'Views/RootView.swift'
+s=p.read_text().replace("https://apps.apple.com/us/app/localdevvpn/id6755608044","https://apps.apple.com/ca/app/wireguard/id1441195209")
+s=s.replace('        URL(string: "stosvpn://")!,\n','')
+s=s.replace('Open LocalDevVPN and connect the VPN, and make sure Wi-Fi is joined to a network.', 'Active le tunnel GHSTX dans WireGuard, connecte le Wi-Fi puis réessaie.').replace('Open LocalDevVPN", systemImage:', 'WireGuard sur l’App Store", systemImage:')
+p.write_text(s)
+# Keep the display name consistent in localized InfoPlist entries.
+import json
+loc=src/'InfoPlist.xcstrings'
+data=json.loads(loc.read_text())
+data['strings'].pop('CFBundleDisplayName',None)
+loc.write_text(json.dumps(data,ensure_ascii=False,indent=2))
+

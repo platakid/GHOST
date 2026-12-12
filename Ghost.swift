@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// GHSTX 0.4.0, modified 2026-12-11. See NOTICE.md.
 import UIKit
 import MapKit
 import CoreLocation
@@ -10,6 +12,7 @@ func usable(_ p: Point) -> Bool {
     p.latitude.isFinite && p.longitude.isFinite && abs(p.latitude) <= 85.051128 && abs(p.longitude) <= 180
 }
 
+#if !GHSTX_DEVICE
 @main
 final class GHSTXApp: UIResponder, UIApplicationDelegate {}
 
@@ -31,6 +34,8 @@ final class GHSTXSceneDelegate: UIResponder, UIWindowSceneDelegate {
         window = nil
     }
 }
+
+#endif
 
 struct Trip: Codable {
     var name: String
@@ -179,62 +184,62 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
             UIView.animate(withDuration:0.25){self.status.alpha = 1}
         }
     }
+    var engineReady = false
+    var configureEngine: (()->Void)?
     private func setup(){
-        let a = menuSheet("Connexion à TLocation","GHSTX transmet le point choisi à TLocation. Installe et configure cette app sur cet iPhone avec LocalDevVPN et ton fichier de jumelage personnel. Connecte le Wi-Fi avant de commencer. Ne partage jamais le fichier de jumelage. Garde TLocation en arrière-plan. GHSTX ne reçoit aucune confirmation de l’état du GPS. Vérifie le résultat dans Plans.")
-        item(a,"Guide officiel de TLocation"){
-            if let u = URL(string:"https://github.com/truongkma/t-location#readme"){UIApplication.shared.open(u)}
-        }
-        item(a,"Versions de TLocation"){
-            if let u = URL(string:"https://github.com/truongkma/t-location/releases/latest"){UIApplication.shared.open(u)}
-        }
-        present(a,animated:true)
+        pause()
+        if let configureEngine = configureEngine {configureEngine()}
+        else {alert("Le jumelage matériel nécessite la version iPhone.")}
     }
-    private func externalURL(_ point:Point?) -> URL? {
-        guard let p = point else {return URL(string:"tlocation://clear-location")}
-        guard usable(p) else {return nil}
-        let locale = Locale(identifier:"en_US_POSIX")
-        let lat = String(format:"%.7f",locale:locale,p.latitude)
-        let lon = String(format:"%.7f",locale:locale,p.longitude)
-        var c = URLComponents()
-        c.scheme = "tlocation"
-        c.host = "simulate-location"
-        c.queryItems = [URLQueryItem(name:"lat",value:lat),URLQueryItem(name:"lon",value:lon)]
-        return c.url
-    }
-    private func confirmSend(_ point:Point?) {
+    private func confirmSend(_ p:Point?){
         guard !queued, presentedViewController == nil else {return}
         pause()
-        guard let url = externalURL(point) else {alert("Coordonnées hors limites.");return}
-        guard UIApplication.shared.canOpenURL(url) else {
-            showStatus("TLocation indisponible sur cet iPhone.")
-            setup()
+        if let p = p, !usable(p) {alert("Position invalide.");return}
+        if !engineReady {
+            let a = UIAlertController(title:"Connecter cet iPhone",message:"La simulation nécessite un jumelage, le mode développeur, une connexion Wi-Fi et le tunnel GHSTX dans WireGuard. Ne partage jamais ton fichier de jumelage.",preferredStyle:.alert)
+            a.addAction(UIAlertAction(title:"Annuler",style:.cancel))
+            a.addAction(UIAlertAction(title:"Configurer",style:.default){ [weak self] _ in self?.setup() })
+            present(a,animated:true)
             return
         }
-        let msg = point.map {format($0)+"\nTLocation recevra ce point fixe. La position peut changer pour les autres apps de cet iPhone. La demande est mémorisée sans minuterie. Vérifie dans Plans."} ?? "TLocation va recevoir une demande d’arrêt. Vérifie le retour à ta vraie position dans Plans."
-        let a = UIAlertController(title:point == nil ? "Rétablir le GPS ?":"Envoyer à TLocation ?",message:msg,preferredStyle:.alert)
+        let msg = p.map {format($0)+"\nCe point fixe peut modifier la position reçue par les autres apps. Contrôle le résultat dans Plans."} ?? "Vérifie ensuite la position fournie par iOS."
+        let a = UIAlertController(title:p == nil ? "Rétablir le GPS réel ?":"Appliquer à cet iPhone ?",message:msg,preferredStyle:.alert)
         a.addAction(UIAlertAction(title:"Annuler",style:.cancel))
-        a.addAction(UIAlertAction(title:point == nil ? "Rétablir":"Envoyer",style:.default){[weak self] _ in
-            guard let self = self else {return}
-            let old = self.defaults.array(forKey:self.holdKey)
-            let previousStop = self.defaults.bool(forKey:"ghstx.stop.requested")
-            if let point = point {self.record(point)}
-            else {self.defaults.set(true,forKey:"ghstx.stop.requested");self.refreshRecall()}
-            self.queued = true
-            UIApplication.shared.open(url,options:[:]) { [weak self] opened in
-                guard let self = self else {return}
-                self.queued = false
-                if opened {
-                    self.showStatus(point == nil ? "Arrêt demandé · vérifie dans Plans" : "Point envoyé · vérifie dans Plans")
-                } else {
-                    self.defaults.set(old,forKey:self.holdKey)
-                    self.defaults.set(previousStop,forKey:"ghstx.stop.requested")
-                    self.refreshRecall()
-                    self.showStatus("Échec de l’ouverture de TLocation.")
-                }
-            }
-        })
+        a.addAction(UIAlertAction(title:"Confirmer",style:.default){[weak self] _ in self?.applyPoint(p)})
         present(a,animated:true)
     }
+    private var requestID:UUID?
+    private func applyPoint(_ p:Point?){
+        guard engineReady,!queued else {showStatus("Moteur indisponible · vérifie le jumelage");return}
+        let key = UUID()
+        requestID = key
+        queued = true
+        showStatus("Commande en cours…")
+        let ticket = GHSTXCommand(p){[weak self] ok in
+            guard let self = self, self.requestID == key else {return}
+            self.queued = false
+            self.requestID = nil
+            guard ok else {self.showStatus("Commande refusée · vérifie la connexion");return}
+            if let p = p {
+                self.record(p)
+                self.showStatus("Point accepté par le moteur · vérifie dans Plans")
+            } else {
+                self.defaults.removeObject(forKey:self.holdKey)
+                self.defaults.removeObject(forKey:"ghstx.stop.requested")
+                self.refreshRecall()
+                self.showStatus("Arrêt confirmé par le moteur · vérifie dans Plans")
+            }
+        }
+        NotificationCenter.default.post(name:GHSTXCommand.channel,object:ticket)
+        if !ticket.received {ticket.finish(false)}
+        DispatchQueue.main.asyncAfter(deadline:.now()+30){[weak self] in
+            guard let self = self,self.requestID == key else {return}
+            self.requestID = nil
+            self.queued = false
+            self.showStatus("Délai dépassé · état inconnu, vérifie dans Plans")
+        }
+    }
+
     private func deselect(){
         selected = nil
         pendingPin = nil
@@ -249,8 +254,24 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
 
     private let checker = CLLocationManager()
     private var awaiting = false
-    private func verifyLocation(){
-        guard !awaiting else {return}
+    private var wantsCenter = false
+    private var centerTicket = UUID()
+    private let iosPin = MKPointAnnotation()
+    private func verifyLocation(recenter:Bool = false){
+        if recenter {
+            pause()
+            search.resignFirstResponder()
+            showStatus("Recherche de la position iOS…")
+        }
+        if awaiting {wantsCenter = wantsCenter || recenter;return}
+        wantsCenter = recenter
+        centerTicket = UUID()
+        let ticket = centerTicket
+        DispatchQueue.main.asyncAfter(deadline:.now()+20){ [weak self] in
+            guard let self = self, self.awaiting, self.centerTicket == ticket else {return}
+            self.awaiting = false
+            self.showStatus("Position indisponible · vérifie les autorisations")
+        }
         checker.delegate = self
         checker.desiredAccuracy = kCLLocationAccuracyBest
         awaiting = true
@@ -279,6 +300,11 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
             showStatus("Pas de mesure iOS récente · réessaie.")
             return
         }
+        if wantsCenter {
+            wantsCenter = false
+            recenter(on:fix)
+            return
+        }
         var message = "Position reçue par GHSTX\n"+format(fix.coordinate)+String(format:"\nPrécision annoncée ± %.0f m",fix.horizontalAccuracy)
         if let p = remembered {
             let distance = fix.distance(from:CLLocation(latitude:p.latitude,longitude:p.longitude))
@@ -289,6 +315,16 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
     }
 
 
+    private func recenter(on fix:CLLocation){
+        guard usable(fix.coordinate) else {showStatus("Hors de la carte");return}
+        map.removeAnnotation(iosPin)
+        iosPin.title = "Position iOS"
+        iosPin.coordinate = fix.coordinate
+        map.addAnnotation(iosPin)
+        let span = min(18000.0,max(650.0,fix.horizontalAccuracy*5.0))
+        map.setRegion(MKCoordinateRegion(center:fix.coordinate,latitudinalMeters:span,longitudinalMeters:span),animated:motion)
+        showStatus("Position iOS · "+format(fix.coordinate))
+    }
     private func enter(){
         guard motion else { return }
         let parts = [panel as UIView,pad]
@@ -387,6 +423,14 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         let id = "location"
         let v = (mapView.dequeueReusableAnnotationView(withIdentifier:id) as? MKMarkerAnnotationView) ?? MKMarkerAnnotationView(annotation:pin,reuseIdentifier:id)
         v.annotation = pin
+        if pin === iosPin {
+            v.markerTintColor = .systemBlue
+            v.glyphImage = UIImage(systemName:"location.fill")
+            v.titleVisibility = .visible
+            v.displayPriority = .required
+            v.animatesWhenAdded = motion
+            return v
+        }
         let cursor = pin === marker
         let finish = pin.title == "Arrivée"
         v.markerTintColor = cursor ? .systemTeal : (finish ? .systemIndigo : .systemOrange)
@@ -526,7 +570,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         info.adjustsFontSizeToFitWidth = true
         info.minimumScaleFactor = 0.7
         let star = icon("bookmark","Enregistrer le trajet"){ [weak self] in self?.save() }
-        let fitButton = icon("arrow.up.left.and.arrow.down.right","Cadrer le trajet"){ [weak self] in self?.fit() }
+        let fitButton = icon("location.fill","Recentrer sur ma position iOS"){ [weak self] in self?.verifyLocation(recenter:true) }
         star.widthAnchor.constraint(equalToConstant:40).isActive = true
         fitButton.widthAnchor.constraint(equalToConstant:40).isActive = true
         mode.textColor = accent
@@ -538,7 +582,11 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         fold.addTarget(self,action:#selector(changePanel),for:.touchUpInside)
         let verify = icon("scope","Vérifier la position iOS"){ [weak self] in self?.verifyLocation() }
         verify.widthAnchor.constraint(equalToConstant:44).isActive = true
-        let eyebrow = stack([mode,UIView(),verify,fold])
+        backStep.setImage(UIImage(systemName:"arrow.uturn.backward"),for:.normal)
+        backStep.widthAnchor.constraint(equalToConstant:42).isActive = true
+        backStep.heightAnchor.constraint(equalToConstant:44).isActive = true
+        backStep.addAction(UIAction{[weak self] _ in self?.undoStep()},for:.touchUpInside)
+        let eyebrow = stack([mode,UIView(),backStep,verify,fold])
         let drag = UIPanGestureRecognizer(target:self,action:#selector(dragPanel(_:)))
         drag.delegate = self
         drag.maximumNumberOfTouches = 1
@@ -583,7 +631,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         transport.spacing = 8
         transport.alignment = .center
         [play,speed,units].forEach { transport.addArrangedSubview($0) }
-        actionButton(sendButton,"Envoyer","arrow.up",primary:true){ [weak self] in
+        actionButton(sendButton,"Appliquer","arrow.up",primary:true){ [weak self] in
             guard let self = self else {return}
             if let p = self.target {self.confirmSend(p)} else {self.setup()}
         }
@@ -741,7 +789,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         preview.coordinate = p
         map.addAnnotation(preview)
         pendingPin = preview
-        showStatus("Point choisi · Envoyer ouvre TLocation")
+        showStatus("Point choisi · Appliquer pour simuler sur l’iPhone")
         update()
         pop(sendButton)
     }
@@ -777,24 +825,99 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         map.setRegion(MKCoordinateRegion(center:p,latitudinalMeters:1200,longitudinalMeters:1200),animated:false)
         choose(p)
     }
+    private let backStep = UIButton(type:.system)
+    private var removedStep:(index:Int,point:Point)?
+    private func removeStop(_ index:Int){
+        guard gps.indices.contains(index) else {return}
+        var points = gps
+        let old = points.remove(at:index)
+        replace(points)
+        removedStep = (index,old)
+        showStatus("Étape retirée · rétablir dans le menu")
+        if !points.isEmpty {fit()}
+    }
+    private func undoStep(){
+        if selected != nil { deselect(); showStatus("Repère retiré");return }
+        if !gps.isEmpty {removeStop(gps.count-1)}
+    }
+    private func restoreStep(){
+        guard let old = removedStep,old.index <= gps.count else {return}
+        var points = gps
+        points.insert(old.point,at:old.index)
+        replace(points)
+        showStatus("Étape rétablie")
+    }
+    private func stopsList(){
+        guard !gps.isEmpty else {return}
+        let sheet = GHSTXStops(points:gps)
+        sheet.choose = {[weak self] i in
+            guard let self = self,self.gps.indices.contains(i) else {return}
+            self.map.setRegion(MKCoordinateRegion(center:self.gps[i],latitudinalMeters:800,longitudinalMeters:800),animated:self.motion)
+        }
+        sheet.remove = {[weak self] i in self?.removeStop(i)}
+        let nav = UINavigationController(rootViewController:sheet)
+        nav.overrideUserInterfaceStyle = .dark
+        if let slide = nav.sheetPresentationController {
+            slide.detents = [.medium(),.large()]
+            slide.prefersGrabberVisible = true
+            slide.preferredCornerRadius = 28
+        }
+        present(nav,animated:true)
+    }
     func menu(){
         search.resignFirstResponder()
-        let a = menuSheet("GHSTX","Point fixe via TLocation. Trajets et joystick servent à choisir le point. Pas de diffusion continue.")
-        item(a,"Configurer TLocation"){self.setup()}
-        item(a,"Vérifier la position iOS"){self.verifyLocation()}
-        if self.remembered != nil {item(a,"Dernier point transmis"){self.restorePoint()}}
-        if let p = target {item(a,"Copier les coordonnées"){UIPasteboard.general.string = self.format(p)}}
-        if selected != nil {item(a,"Retirer le repère"){self.deselect()}}
-        item(a,"Lieux et trajets"){self.saved()}
-        item(a,"Retirer la dernière étape"){if !self.gps.isEmpty {self.replace(Array(self.gps.dropLast()))}}
-        item(a,"Revenir au départ"){self.progress = 0;self.manual = nil;self.update()}
-        item(a,repeatRoute ? "Désactiver la boucle":"Lire en boucle"){self.repeatRoute.toggle();self.update()}
-        item(a,map.mapType == .standard ? "Vue satellite":"Vue standard"){self.map.mapType = self.map.mapType == .standard ? .hybrid : .standard}
-        item(a,"Importer un GPX"){let d = UIDocumentPickerViewController(forOpeningContentTypes:[.data],asCopy:true);d.delegate = self;self.present(d,animated:true)}
-        item(a,"Partager le GPX"){self.exportGPX()}
-        a.addAction(UIAlertAction(title:"Effacer le trajet",style:.destructive){_ in self.replace([])})
-        present(a,animated:true)
+        pause()
+        let drawer = GHSTXDrawer()
+        drawer.group("Cet iPhone")
+        let code = defaults.integer(forKey:"ghstx.loopbackCode")
+        drawer.row("network","WireGuard",code == 0 ? "Activer le tunnel GHSTX dans WireGuard":"Port local indisponible · code "+String(code)){ [weak self] in
+            self?.alert("Dans WireGuard, importe GHSTX.conf, active le tunnel et garde le Wi-Fi actif. Reviens dans Connexion GPS. Si le port local est occupé, ferme les autres apps utilisant le même profil et relance GHSTX. Le statut du moteur confirme la connexion, pas la position.")
+        }
+        drawer.row("antenna.radiowaves.left.and.right","Connexion GPS",engineReady ? "Moteur prêt · réglages" : "Configurer le jumelage"){[weak self] in self?.setup()}
+        drawer.row("location.fill","Ma position","Recentrer avec la mesure iOS"){[weak self] in self?.verifyLocation(recenter:true)}
+        drawer.row("scope","Vérifier la position","Comparer au dernier point appliqué"){[weak self] in self?.verifyLocation()}
+        if remembered != nil {drawer.row("clock.arrow.circlepath","Dernier point","Replacer, appliquer ou oublier"){[weak self] in self?.restorePoint()}}
+        drawer.group("Carte et trajet")
+        if selected != nil {drawer.row("mappin.slash","Retirer le repère","Conserver le trajet"){[weak self] in self?.deselect()}}
+        if !gps.isEmpty {
+            drawer.row("arrow.uturn.backward","Annuler la dernière étape","Retirer le dernier point du trajet"){[weak self] in
+                guard let self = self else {return}
+                self.removeStop(self.gps.count-1)
+            }
+            drawer.row("list.number","Modifier les étapes","Balayer une étape pour la supprimer"){[weak self] in self?.stopsList()}
+            drawer.row("arrow.up.left.and.arrow.down.right","Cadrer le trajet","Afficher toutes les étapes"){[weak self] in self?.deselect();self?.fit()}
+        }
+        if removedStep != nil {drawer.row("arrow.uturn.forward","Rétablir l’étape","Annuler la suppression"){[weak self] in self?.restoreStep()}}
+        if total > 0 {
+            drawer.row("backward.end","Revenir au départ","Lecture du trajet dans GHSTX"){[weak self] in self?.progress = 0;self?.manual = nil;self?.deselect()}
+            drawer.row("repeat",repeatRoute ? "Désactiver la boucle":"Lire en boucle","Lecture locale"){[weak self] in self?.repeatRoute.toggle();self?.update()}
+        }
+        drawer.row("square.3.layers.3d",map.mapType == .standard ? "Vue satellite":"Carte standard","Changer le fond de carte"){[weak self] in
+            guard let self = self else {return}
+            self.map.mapType = self.map.mapType == .standard ? .hybrid : .standard
+        }
+        drawer.group("Bibliothèque")
+        drawer.row("bookmark","Favoris","Lieux et trajets enregistrés"){[weak self] in self?.saved()}
+        if let p = target {drawer.row("doc.on.doc","Copier les coordonnées",format(p)){UIPasteboard.general.string = self.format(p)}}
+        drawer.row("square.and.arrow.down","Importer un GPX","Depuis Fichiers"){[weak self] in
+            let d = UIDocumentPickerViewController(forOpeningContentTypes:[.data],asCopy:true)
+            d.delegate = self
+            self?.present(d,animated:true)
+        }
+        if !gps.isEmpty {
+            drawer.row("square.and.arrow.up","Exporter le trajet","Partager au format GPX"){[weak self] in self?.exportGPX()}
+            drawer.row("trash","Effacer le trajet","Sans modifier la position de l’iPhone",danger:true){[weak self] in
+                guard let self = self else {return}
+                let a = self.menuSheet("Effacer le trajet ?")
+                a.addAction(UIAlertAction(title:"Effacer",style:.destructive){_ in self.replace([])})
+                self.present(a,animated:true)
+            }
+        }
+        drawer.group("À propos")
+        drawer.row("info.circle","GHSTX 0.4","TLocation 1.6.0 · AGPL-3.0"){[weak self] in self?.alert("Moteur TLocation par truongkma, dérivé de StikDebug. Licence AGPL-3.0 incluse. La position renvoyée par iOS peut être simulée.")}
+        present(drawer,animated:true)
     }
+
     func save(_ explicit:[Point]? = nil){
         let ps = explicit ?? (selected.map {[$0]} ?? gps)
         guard !ps.isEmpty else {alert("Appuie longuement sur la carte pour choisir un point.");return}
@@ -827,6 +950,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         pause()
         selected = nil
         pendingPin = nil
+        removedStep = nil
         gps = ps
         progress = 0
         manual = nil
@@ -935,10 +1059,12 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         let picked = target
         label.text = picked.map {format($0)} ?? "Choisir un lieu"
         let km = String(format:"%.2f km",total/1000)
-        info.text = total > 0 ? "\(gps.count) étapes · \(km) · lecture locale" : "Point fixe via TLocation · position à vérifier"
-        if selected != nil { info.text = "Point prêt à transmettre à TLocation" }
+        info.text = total > 0 ? "\(gps.count) étapes · \(km) · lecture locale" : "Moteur intégré · point fixe"
+        if selected != nil { info.text = "Point prêt à appliquer à l’iPhone" }
+        backStep.isEnabled = selected != nil || !gps.isEmpty
+        backStep.accessibilityLabel = selected == nil ? "Annuler la dernière étape":"Retirer le repère"
         addButton.isHidden = selected == nil
-        sendButton.setTitle(picked == nil ? "  Configurer":"  Envoyer",for:.normal)
+        sendButton.setTitle(picked == nil ? "  Configurer":"  Appliquer",for:.normal)
         transport.isHidden = collapsed || total == 0
         slider.isHidden = collapsed || total == 0
         mode.text = running ? "LECTURE LOCALE" : (selected == nil ? "POSITION IPHONE":"REPÈRE SÉLECTIONNÉ")
@@ -1000,9 +1126,11 @@ extension Studio {
         precondition(windowSceneReady)
         let a = Point(latitude:45.5017,longitude:-73.5673)
         let b = Point(latitude:45.504,longitude:-73.566)
-        precondition(externalURL(nil)?.absoluteString == "tlocation://clear-location")
-        precondition(externalURL(Point(latitude:45.5,longitude:-73.25))?.absoluteString == "tlocation://simulate-location?lat=45.5000000&lon=-73.2500000")
-        precondition(externalURL(Point(latitude:92,longitude:0)) == nil)
+        var calls = 0
+        let signal = GHSTXCommand(a) { _ in calls += 1 }
+        signal.finish(true)
+        signal.finish(false)
+        precondition(calls == 1)
         if phase == "restore" {
             precondition(remembered?.latitude == a.latitude)
             changePanel()
@@ -1068,6 +1196,18 @@ extension Studio {
             precondition(selected?.latitude == a.latitude)
             addStop()
             precondition(gps.count == 1 && selected == nil)
+            choose(b)
+            undoStep()
+            precondition(selected == nil && gps.count == 1)
+            replace([a,b,a])
+            removeStop(1)
+            precondition(gps.count == 2 && total == 0)
+            restoreStep()
+            precondition(gps.count == 3 && gps[1].latitude == b.latitude)
+            undoStep()
+            precondition(gps.count == 2 && gps.last?.latitude == b.latitude)
+            recenter(on:CLLocation(latitude:b.latitude,longitude:b.longitude))
+            precondition(iosPin.coordinate.latitude == b.latitude && gps.count == 2)
             record(a)
             replace([a,b])
             fit()
@@ -1079,6 +1219,202 @@ extension Studio {
         }
     }
     var windowSceneReady: Bool { view.window?.windowScene?.delegate is GHSTXSceneDelegate }
+}
+#endif
+
+
+
+final class GHSTXDrawer:UIViewController {
+    private let list = UIStackView()
+    private var section = UIStackView()
+    private let mint = UIColor(red:0.32,green:0.89,blue:0.72,alpha:1)
+    init(){
+        super.init(nibName:nil,bundle:nil)
+        overrideUserInterfaceStyle = .dark
+        modalPresentationStyle = .pageSheet
+        if let sheet = sheetPresentationController {
+            sheet.detents = [.custom(identifier:.init("studio")){ $0.maximumDetentValue*0.68 },.large()]
+            sheet.prefersGrabberVisible = true
+            sheet.preferredCornerRadius = 30
+        }
+        list.axis = .vertical
+        list.spacing = 10
+    }
+    required init?(coder:NSCoder){return nil}
+    override func viewDidLoad(){
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(white:0.075,alpha:1)
+        let title = UILabel()
+        title.text = "GHSTX"
+        title.font = .systemFont(ofSize:22,weight:.bold)
+        let close = UIButton(type:.custom)
+        close.tintColor = .white
+        close.setImage(UIImage(systemName:"xmark"),for:.normal)
+        close.accessibilityLabel = "Fermer"
+        close.backgroundColor = UIColor(white:0.19,alpha:1)
+        close.layer.cornerRadius = 20
+        close.addAction(UIAction{[weak self] _ in self?.dismiss(animated:true)},for:.touchUpInside)
+        let header = UIStackView(arrangedSubviews:[title,close])
+        header.alignment = .center
+        let scroll = UIScrollView()
+        scroll.showsVerticalScrollIndicator = false
+        for v in [header,scroll] {v.translatesAutoresizingMaskIntoConstraints = false;view.addSubview(v)}
+        scroll.addSubview(list)
+        list.translatesAutoresizingMaskIntoConstraints = false
+        let guide = scroll.contentLayoutGuide
+        NSLayoutConstraint.activate([
+            close.heightAnchor.constraint(equalToConstant:40),close.widthAnchor.constraint(equalToConstant:40),
+            header.topAnchor.constraint(equalTo:view.safeAreaLayoutGuide.topAnchor,constant:21),
+            header.leadingAnchor.constraint(equalTo:view.leadingAnchor,constant:22),
+            header.trailingAnchor.constraint(equalTo:view.trailingAnchor,constant:-18),
+            scroll.topAnchor.constraint(equalTo:header.bottomAnchor,constant:8),
+            scroll.bottomAnchor.constraint(equalTo:view.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo:view.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo:view.trailingAnchor),
+            list.topAnchor.constraint(equalTo:guide.topAnchor,constant:6),
+            list.leadingAnchor.constraint(equalTo:guide.leadingAnchor,constant:16),
+            list.trailingAnchor.constraint(equalTo:guide.trailingAnchor,constant:-16),
+            list.bottomAnchor.constraint(equalTo:guide.bottomAnchor,constant:-42),
+            list.widthAnchor.constraint(equalTo:scroll.frameLayoutGuide.widthAnchor,constant:-32)
+        ])
+        if !UIAccessibility.isReduceMotionEnabled {
+            for (i,v) in list.arrangedSubviews.enumerated(){
+                v.alpha = 0
+                v.transform = CGAffineTransform(translationX:0,y:14)
+                UIView.animate(withDuration:0.4,delay:0.035*Double(i),usingSpringWithDamping:0.87,initialSpringVelocity:0.4,options:[.allowUserInteraction],animations:{v.alpha = 1;v.transform = .identity},completion:nil)
+            }
+        }
+    }
+    func group(_ name:String){
+        let title = UILabel()
+        title.text = "  "+name
+        title.font = .systemFont(ofSize:14,weight:.semibold)
+        title.textColor = .secondaryLabel
+        list.addArrangedSubview(title)
+        section = UIStackView()
+        section.axis = .vertical
+        section.backgroundColor = UIColor(white:0.137,alpha:1)
+        section.layer.cornerCurve = .continuous
+        section.layer.cornerRadius = 21
+        section.clipsToBounds = true
+        list.addArrangedSubview(section)
+        list.setCustomSpacing(22,after:section)
+    }
+    func row(_ symbol:String,_ name:String,_ note:String,danger:Bool = false,run:@escaping ()->Void){
+        let b = UIButton(type:.custom)
+        let picture = UIImageView(image:UIImage(systemName:symbol))
+        picture.tintColor = danger ? .systemRed : mint
+        picture.contentMode = .scaleAspectFit
+        let title = UILabel()
+        title.font = .systemFont(ofSize:16,weight:.medium)
+        title.text = name
+        title.textColor = danger ? .systemRed : .white
+        title.numberOfLines = 0
+        let sub = UILabel()
+        sub.font = .systemFont(ofSize:13)
+        sub.textColor = .secondaryLabel
+        sub.numberOfLines = 0
+        sub.text = note
+        let labels = UIStackView(arrangedSubviews:[title,sub])
+        labels.axis = .vertical
+        labels.spacing = 3
+        let arrow = UIImageView(image:UIImage(systemName:"chevron.right"))
+        arrow.contentMode = .scaleAspectFit
+        arrow.tintColor = .tertiaryLabel
+        let stack = UIStackView(arrangedSubviews:[picture,labels,arrow])
+        stack.isUserInteractionEnabled = false
+        stack.alignment = .center
+        stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        b.addSubview(stack)
+        b.accessibilityLabel = name
+        b.accessibilityHint = note
+        NSLayoutConstraint.activate([
+            picture.widthAnchor.constraint(equalToConstant:24),arrow.widthAnchor.constraint(equalToConstant:10),
+            stack.leadingAnchor.constraint(equalTo:b.leadingAnchor,constant:17),
+            stack.trailingAnchor.constraint(equalTo:b.trailingAnchor,constant:-16),
+            stack.topAnchor.constraint(equalTo:b.topAnchor,constant:14),
+            stack.bottomAnchor.constraint(equalTo:b.bottomAnchor,constant:-14)])
+        b.addAction(UIAction{[weak b] _ in b?.backgroundColor = UIColor.white.withAlphaComponent(0.08)},for:.touchDown)
+        b.addAction(UIAction{[weak b] _ in b?.backgroundColor = .clear},for:[.touchDragExit,.touchCancel,.touchUpOutside])
+        b.addAction(UIAction{[weak self] _ in
+            UISelectionFeedbackGenerator().selectionChanged()
+            self?.dismiss(animated:true,completion:run)
+        },for:.touchUpInside)
+        section.addArrangedSubview(b)
+    }
+}
+final class GHSTXStops:UITableViewController {
+    let points:[Point]
+    var choose:((Int)->Void)?
+    var remove:((Int)->Void)?
+    init(points:[Point]){
+        self.points = points
+        super.init(style:.insetGrouped)
+        title = "Étapes"
+        navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem:.done,target:self,action:#selector(closeList))
+    }
+    required init?(coder:NSCoder){return nil}
+    @objc private func closeList(){dismiss(animated:true)}
+    override func tableView(_ tableView:UITableView,numberOfRowsInSection section:Int)->Int {points.count}
+    override func tableView(_ tableView:UITableView,cellForRowAt indexPath:IndexPath)->UITableViewCell {
+        let c = tableView.dequeueReusableCell(withIdentifier:"stop") ?? UITableViewCell(style:.subtitle,reuseIdentifier:"stop")
+        let p = points[indexPath.row]
+        c.textLabel?.text = "Étape \(indexPath.row+1)"
+        c.detailTextLabel?.text = String(format:"%.6f, %.6f",p.latitude,p.longitude)
+        c.accessoryType = .disclosureIndicator
+        return c
+    }
+    override func tableView(_ tableView:UITableView,didSelectRowAt indexPath:IndexPath){
+        let action = choose
+        dismiss(animated:true){action?(indexPath.row)}
+    }
+    override func tableView(_ tableView:UITableView,trailingSwipeActionsConfigurationForRowAt indexPath:IndexPath)->UISwipeActionsConfiguration?{
+        let deletion = UIContextualAction(style:.destructive,title:"Supprimer"){[weak self] _,_,finish in
+            let action = self?.remove
+            finish(true)
+            self?.dismiss(animated:true){action?(indexPath.row)}
+        }
+        return UISwipeActionsConfiguration(actions:[deletion])
+    }
+}
+
+
+final class GHSTXCommand {
+    static let channel = Notification.Name("ca.ghstx.locationCommand")
+    let point:Point?
+    var received = false
+    private var completion:((Bool)->Void)?
+    init(_ point:Point?, completion:@escaping (Bool)->Void) {
+        self.point = point
+        self.completion = completion
+    }
+    func finish(_ success:Bool) {
+        let callback = completion
+        completion = nil
+        callback?(success)
+    }
+}
+
+#if GHSTX_DEVICE
+import SwiftUI
+struct GHSTXScreen: UIViewControllerRepresentable {
+    let ready:Bool
+    let configure:()->Void
+    func makeUIViewController(context:Context)->Studio {
+        let screen = Studio()
+        screen.engineReady = ready
+        screen.configureEngine = configure
+        NotificationCenter.default.addObserver(screen,selector:#selector(Studio.onInactive),name:UIApplication.willResignActiveNotification,object:nil)
+        return screen
+    }
+    func updateUIViewController(_ screen:Studio,context:Context){
+        screen.engineReady = ready
+        screen.configureEngine = configure
+    }
+}
+extension Studio {
+    @objc func onInactive(){suspend()}
 }
 #endif
 
