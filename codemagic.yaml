@@ -28,48 +28,116 @@ workflows:
       - name: Launch twice on iOS 27 and verify map and route state
         script: |
           set -euo pipefail
-          xcrun simctl list devices available -j > QA/devices.json
-          UDID=$(python3 - <<'PY'
-          import json
-          devices=json.load(open("QA/devices.json"))["devices"]
-          choices=[]
-          for runtime, models in devices.items():
-              if ".iOS-27-" not in runtime: continue
-              for d in models:
-                  if d["name"].startswith("iPhone"):
-                      choices.append((d["name"]=="iPhone 14",runtime,d["name"]=="iPhone 17",d["udid"]))
-          if not choices: raise SystemExit("No available iOS 27 iPhone simulator. See QA/devices.json.")
-          print(max(choices)[-1])
+          python3 -u - <<'PY'
+          import json, os, re, shutil, subprocess, time
+          from pathlib import Path
+          
+          qa = Path("QA")
+          qa.mkdir(exist_ok=True)
+          app = "ca.ghost.routestudio"
+          def sim(*args, env=None, timeout=90):
+              result = subprocess.run(["xcrun", "simctl", *args], check=False, timeout=timeout,
+                                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+              if result.returncode:
+                  raise RuntimeError(f"simctl {args[0]} ({result.returncode})\n{result.stdout}")
+              return result.stdout
+          
+          def screenshot(device, name):
+              dest = str(qa / (name + ".png"))
+              # Let simctl choose on a single display. Otherwise parse its actual display IDs.
+              try:
+                  sim("io", device, "screenshot", dest, timeout=20)
+                  return
+              except Exception as err:
+                  diagnostic = str(err)
+              ids = re.findall(r"--display=(\d+)[^\n]*?\(primary\)", diagnostic)
+              for display in dict.fromkeys(ids + ["1"]):
+                  try:
+                      sim("io", device, "screenshot", "--display="+display, dest, timeout=20)
+                      return
+                  except Exception as err:
+                      diagnostic += "\n" + str(err)
+              print("Optional screenshot unavailable:", name, flush=True)
+              try:
+                  (qa / (name + "-capture.log")).write_text(diagnostic)
+              except OSError:
+                  pass
+          
+          def choose():
+              raw = sim("list", "devices", "available", "-j")
+              (qa / "devices.json").write_text(raw)
+              priority = ["iPhone 14","iPhone 17","iPhone 16","iPhone 17 Pro","iPhone 16 Pro"]
+              choices = []
+              for key, models in json.loads(raw)["devices"].items():
+                  if ".iOS-27-" not in key: continue
+                  version = tuple(-int(x) for x in re.findall(r"\d+", key.split(".iOS-")[-1]))
+                  for d in models:
+                      name = d["name"]
+                      if not name.startswith("iPhone"): continue
+                      rank = priority.index(name) if name in priority else len(priority)
+                      choices.append((rank,version,name,d["udid"]))
+              fallback = None
+              for i,(_,_,name,udid) in enumerate(sorted(choices)[:3]):
+                  print("Starting",name,udid,flush=True)
+                  try:
+                      boot = sim("bootstatus",udid,"-b",timeout=210)
+                      (qa / f"boot-{i}.log").write_text(boot)
+                      if "data migration failed" not in boot.lower():
+                          return udid
+                      print("Migration warning; trying another simulator.",flush=True)
+                      if fallback is None: fallback = udid
+                  except (RuntimeError,subprocess.TimeoutExpired) as err:
+                      (qa / f"boot-{i}.log").write_text(str(err))
+              if fallback:
+                  print("No clean boot. Both live app checks are still mandatory.",flush=True)
+                  return fallback
+              raise RuntimeError("No available iOS 27 iPhone booted. Inspect QA/boot-*.log and devices.json.")
+          
+          def check(device):
+              results = qa / "results.txt"
+              results.write_text("")
+              sim("install",device,"Simulator/GHOST.app")
+              data = Path(sim("get_app_container",device,app,"data").strip())
+              for phase,theme in [("first","light"),("restore","dark")]:
+                  sim("ui",device,"appearance",theme)
+                  marker = data / "Documents" / ("passed-"+phase)
+                  if marker.exists(): marker.unlink()
+                  env = dict(os.environ,SIMCTL_CHILD_GHOST_CHECK="1",SIMCTL_CHILD_GHOST_PHASE=phase)
+                  output = sim("launch",device,app,env=env)
+                  print(output,flush=True)
+                  match = re.search(re.escape(app)+r":\s*(\d+)",output)
+                  if not match: raise RuntimeError("No simulator process ID")
+                  pid = int(match.group(1))
+                  for _ in range(75):
+                      if marker.is_file() and marker.read_text()=="OK": break
+                      time.sleep(1)
+                  else: raise RuntimeError("GHOST did not confirm "+phase)
+                  time.sleep(3)
+                  os.kill(pid,0)
+                  screenshot(device,"GHOST-"+theme)
+                  sim("terminate",device,app)
+                  with results.open("a") as f: print("PASS",phase,theme,file=f)
+                  print("PASS",phase,theme,flush=True)
+          
+          def main():
+              device = choose()
+              try:
+                  check(device)
+              except Exception:
+                  screenshot(device,"failure")
+                  try:
+                      logs = sim("spawn",device,"log","show","--style","compact","--last","3m",
+                                 "--predicate",'process == "GHOST"',timeout=30)
+                      (qa / "launch.log").write_text(logs)
+                      for p in (Path.home()/"Library/Logs/DiagnosticReports").glob("GHOST*.ips"):
+                          shutil.copy2(p,qa)
+                  except Exception as err:
+                      print("Diagnostics incomplete",err)
+                  raise
+          
+          if __name__=="__main__":
+              main()
           PY
-          )
-          ID=ca.ghost.routestudio
-          diagnose() {
-            xcrun simctl spawn "$UDID" log show --style compact --last 3m --predicate 'process == "GHOST"' > QA/launch.log 2>&1 || true
-            xcrun simctl io "$UDID" screenshot QA/failure.png || true
-            find "$HOME/Library/Logs/DiagnosticReports" -name 'GHOST*.ips' -exec cp {} QA/ \; || true
-          }
-          trap diagnose ERR
-          xcrun simctl bootstatus "$UDID" -b
-          xcrun simctl install "$UDID" Simulator/GHOST.app
-          DATA=$(xcrun simctl get_app_container "$UDID" "$ID" data)
-          for phase in first restore; do
-            if [ "$phase" = first ]; then theme=light; else theme=dark; fi
-            xcrun simctl ui "$UDID" appearance "$theme"
-            OUTPUT=$(SIMCTL_CHILD_GHOST_CHECK=1 SIMCTL_CHILD_GHOST_PHASE="$phase" xcrun simctl launch "$UDID" "$ID")
-            echo "$OUTPUT"
-            PID=$(echo "$OUTPUT" | awk 'END {print $NF}')
-            for i in {1..75}; do
-              if [ -f "$DATA/Documents/passed-$phase" ]; then break; fi
-              sleep 1
-            done
-            test -f "$DATA/Documents/passed-$phase"
-            sleep 3
-            kill -0 "$PID"
-            xcrun simctl io "$UDID" screenshot "QA/GHOST-$theme.png"
-            echo "PASS $phase $theme" | tee -a QA/results.txt
-            xcrun simctl terminate "$UDID" "$ID"
-          done
-          trap - ERR
       - name: Package iPhone build after simulator checks
         script: |
           set -euo pipefail
