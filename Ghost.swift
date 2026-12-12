@@ -1,5 +1,6 @@
 import UIKit
 import MapKit
+import CoreLocation
 import UniformTypeIdentifiers
 import Foundation
 
@@ -10,10 +11,10 @@ func usable(_ p: Point) -> Bool {
 }
 
 @main
-final class GhostApp: UIResponder, UIApplicationDelegate {}
+final class GHSTXApp: UIResponder, UIApplicationDelegate {}
 
-@objc(GhostSceneDelegate)
-final class GhostSceneDelegate: UIResponder, UIWindowSceneDelegate {
+@objc(GHSTXSceneDelegate)
+final class GHSTXSceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         guard let ws = scene as? UIWindowScene else {return}
@@ -61,7 +62,7 @@ final class GPXReader: NSObject, XMLParserDelegate {
     }
 }
 
-final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UIDocumentPickerDelegate {
+final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UIDocumentPickerDelegate, CLLocationManagerDelegate, UIGestureRecognizerDelegate {
     private let boost = UISegmentedControl(items:["1×","5×","20×"])
     private let velocity = UILabel()
     private let multipliers:[Double] = [1,5,20]
@@ -78,7 +79,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
     @objc private func refreshVelocity(){
         let kmh = Int((manualMps*3.6).rounded())
         velocity.text = "Joystick · max. \(kmh) km/h"
-        velocity.textColor = boost.selectedSegmentIndex > 0 ? .systemBlue : .secondaryLabel
+        velocity.textColor = boost.selectedSegmentIndex > 0 ? accent : .secondaryLabel
         boost.accessibilityValue = "Maximum \(kmh) kilomètres par heure"
     }
     private func manualStep(_ p:Point,vector:CGPoint,dt:Double) -> Point {
@@ -95,16 +96,199 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
     private var lastCount = -1
     private var reveal: Timer?
     private var motion: Bool { !UIAccessibility.isReduceMotionEnabled }
-    private func glass(_ v:UIVisualEffectView,radius:CGFloat) {
-        if #available(iOS 26.0,*) {
-            v.effect = UIGlassEffect(style:.regular)
+    private let recall = UIButton(type:.system)
+    private var selected:Point?
+    private let holdKey = "ghstx.last.request.v1"
+    private var remembered:Point? {
+        guard let r = defaults.array(forKey:holdKey) as? [Double],r.count == 3 else {return nil}
+        let p = Point(latitude:r[0],longitude:r[1])
+        return usable(p) ? p : nil
+    }
+    private func record(_ p:Point){
+        defaults.set([p.latitude,p.longitude,Date().timeIntervalSince1970],forKey:holdKey)
+        defaults.removeObject(forKey:"ghstx.stop.requested")
+        refreshRecall()
+    }
+    private func refreshRecall(){
+        guard let r = defaults.array(forKey:holdKey) as? [Double],r.count == 3,remembered != nil else {
+            recall.isHidden = true
+            return
         }
+        let stop = defaults.bool(forKey:"ghstx.stop.requested")
+        let date = DateFormatter.localizedString(from:Date(timeIntervalSince1970:r[2]),dateStyle:.short,timeStyle:.short)
+        recall.isHidden = collapsed
+        recall.setTitle(stop ? "Arrêt demandé · vérifier ou réessayer ›" : "Dernier envoi · "+date+"   ↗",for:.normal)
+    }
+    private func restorePoint(){
+        guard let p = remembered else {return}
+        let a = menuSheet("Dernier point transmis",format(p)+"\nAucune expiration programmée. L’état du GPS est inconnu. Si iOS interrompt la simulation, vérifie la connexion puis renvoie le point.")
+        item(a,"Replacer le repère"){self.focus(p)}
+        item(a,"Renvoyer le même point"){self.confirmSend(p)}
+        item(a,"Demander le retour au GPS réel"){self.confirmSend(nil)}
+        item(a,"Oublier ce point sans modifier le GPS"){
+            self.defaults.removeObject(forKey:self.holdKey)
+            self.defaults.removeObject(forKey:"ghstx.stop.requested")
+            self.refreshRecall()
+            self.showStatus("Historique effacé sur cet appareil.")
+        }
+        present(a,animated:true)
+    }
+    private let sendButton = UIButton(type:.custom)
+    private let clearButton = UIButton(type:.custom)
+    private let addButton = UIButton(type:.custom)
+    private let status = UILabel()
+    private let speedPanel = UIView()
+    private let accent = UIColor(red:0.23,green:0.86,blue:0.68,alpha:1)
+    private let surface = UIColor(white:0.105,alpha:1)
+    private let raised = UIColor(white:0.18,alpha:1)
+    private var queued = false
+    private var target:Point? { selected ?? (gps.isEmpty ? nil : current) }
+
+    private func style(_ v:UIView,radius:CGFloat){
+        v.backgroundColor = surface
         v.layer.cornerCurve = .continuous
         v.layer.cornerRadius = radius
         v.layer.borderWidth = 0.7
-        v.layer.borderColor = UIColor.white.withAlphaComponent(0.36).cgColor
-        v.clipsToBounds = true
+        v.layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
+        v.layer.shadowColor = UIColor.black.cgColor
+        v.layer.shadowOpacity = 0.26
+        v.layer.shadowRadius = 12
+        v.layer.shadowOffset = CGSize(width:0,height:4)
     }
+    private func actionButton(_ b:UIButton,_ title:String,_ image:String,primary:Bool = false,handler:@escaping ()->Void) {
+        b.setTitle("  "+title,for:.normal)
+        b.setImage(UIImage(systemName:image,withConfiguration:UIImage.SymbolConfiguration(pointSize:14,weight:.semibold)),for:.normal)
+        b.titleLabel?.font = .systemFont(ofSize:14,weight:.semibold)
+        b.titleLabel?.adjustsFontSizeToFitWidth = true
+        b.titleLabel?.minimumScaleFactor = 0.69
+        b.setTitleColor(primary ? .black:.white,for:.normal)
+        b.tintColor = primary ? .black:.white
+        b.backgroundColor = primary ? .white:raised
+        b.layer.cornerRadius = 22
+        b.heightAnchor.constraint(equalToConstant:44).isActive = true
+        b.addAction(UIAction { [weak self,weak b] _ in
+            if let b = b {self?.pop(b)}
+            handler()
+        },for:.touchUpInside)
+    }
+    private func showStatus(_ message:String) {
+        if collapsed {changePanel()}
+        status.text = message
+        if motion {
+            status.alpha = 0.2
+            UIView.animate(withDuration:0.25){self.status.alpha = 1}
+        }
+    }
+    private func setup(){
+        let a = menuSheet("Connexion à TLocation","GHSTX transmet le point choisi à TLocation. Installe et configure cette app sur cet iPhone avec LocalDevVPN et ton fichier de jumelage personnel. Connecte le Wi-Fi avant de commencer. Ne partage jamais le fichier de jumelage. Garde TLocation en arrière-plan. GHSTX ne reçoit aucune confirmation de l’état du GPS. Vérifie le résultat dans Plans.")
+        item(a,"Guide officiel de TLocation"){
+            if let u = URL(string:"https://github.com/truongkma/t-location#readme"){UIApplication.shared.open(u)}
+        }
+        item(a,"Versions de TLocation"){
+            if let u = URL(string:"https://github.com/truongkma/t-location/releases/latest"){UIApplication.shared.open(u)}
+        }
+        present(a,animated:true)
+    }
+    private func externalURL(_ point:Point?) -> URL? {
+        guard let p = point else {return URL(string:"tlocation://clear-location")}
+        guard usable(p) else {return nil}
+        let locale = Locale(identifier:"en_US_POSIX")
+        let lat = String(format:"%.7f",locale:locale,p.latitude)
+        let lon = String(format:"%.7f",locale:locale,p.longitude)
+        var c = URLComponents()
+        c.scheme = "tlocation"
+        c.host = "simulate-location"
+        c.queryItems = [URLQueryItem(name:"lat",value:lat),URLQueryItem(name:"lon",value:lon)]
+        return c.url
+    }
+    private func confirmSend(_ point:Point?) {
+        guard !queued, presentedViewController == nil else {return}
+        pause()
+        guard let url = externalURL(point) else {alert("Coordonnées hors limites.");return}
+        guard UIApplication.shared.canOpenURL(url) else {
+            showStatus("TLocation indisponible sur cet iPhone.")
+            setup()
+            return
+        }
+        let msg = point.map {format($0)+"\nTLocation recevra ce point fixe. La position peut changer pour les autres apps de cet iPhone. La demande est mémorisée sans minuterie. Vérifie dans Plans."} ?? "TLocation va recevoir une demande d’arrêt. Vérifie le retour à ta vraie position dans Plans."
+        let a = UIAlertController(title:point == nil ? "Rétablir le GPS ?":"Envoyer à TLocation ?",message:msg,preferredStyle:.alert)
+        a.addAction(UIAlertAction(title:"Annuler",style:.cancel))
+        a.addAction(UIAlertAction(title:point == nil ? "Rétablir":"Envoyer",style:.default){[weak self] _ in
+            guard let self = self else {return}
+            let old = self.defaults.array(forKey:self.holdKey)
+            let previousStop = self.defaults.bool(forKey:"ghstx.stop.requested")
+            if let point = point {self.record(point)}
+            else {self.defaults.set(true,forKey:"ghstx.stop.requested");self.refreshRecall()}
+            self.queued = true
+            UIApplication.shared.open(url,options:[:]) { [weak self] opened in
+                guard let self = self else {return}
+                self.queued = false
+                if opened {
+                    self.showStatus(point == nil ? "Arrêt demandé · vérifie dans Plans" : "Point envoyé · vérifie dans Plans")
+                } else {
+                    self.defaults.set(old,forKey:self.holdKey)
+                    self.defaults.set(previousStop,forKey:"ghstx.stop.requested")
+                    self.refreshRecall()
+                    self.showStatus("Échec de l’ouverture de TLocation.")
+                }
+            }
+        })
+        present(a,animated:true)
+    }
+    private func deselect(){
+        selected = nil
+        pendingPin = nil
+        update()
+    }
+    private func addStop(){
+        guard let p = selected else {return}
+        guard gps.count < 5000 else {alert("Limite de 5 000 étapes.");return}
+        replace(gps+[p])
+        showStatus("Étape ajoutée au trajet local.")
+    }
+
+    private let checker = CLLocationManager()
+    private var awaiting = false
+    private func verifyLocation(){
+        guard !awaiting else {return}
+        checker.delegate = self
+        checker.desiredAccuracy = kCLLocationAccuracyBest
+        awaiting = true
+        switch checker.authorizationStatus {
+        case .notDetermined: checker.requestWhenInUseAuthorization()
+        case .authorizedWhenInUse,.authorizedAlways: checker.requestLocation()
+        default: awaiting = false; showStatus("Position indisponible · autorise GHSTX dans Réglages.")
+        }
+    }
+    func locationManagerDidChangeAuthorization(_ manager:CLLocationManager){
+        guard awaiting else {return}
+        switch manager.authorizationStatus {
+        case .authorizedWhenInUse,.authorizedAlways: manager.requestLocation()
+        case .notDetermined:break
+        default: awaiting = false;showStatus("Lecture de position non autorisée.")
+        }
+    }
+    func locationManager(_ manager:CLLocationManager,didFailWithError error:Error){
+        awaiting = false
+        showStatus("Mesure iOS indisponible · réessayer plus tard")
+    }
+    func locationManager(_ manager:CLLocationManager,didUpdateLocations locations:[CLLocation]){
+        guard awaiting else {return}
+        awaiting = false
+        guard let fix = locations.last,CLLocationCoordinate2DIsValid(fix.coordinate),fix.horizontalAccuracy >= 0,abs(fix.timestamp.timeIntervalSinceNow) < 30 else {
+            showStatus("Pas de mesure iOS récente · réessaie.")
+            return
+        }
+        var message = "Position reçue par GHSTX\n"+format(fix.coordinate)+String(format:"\nPrécision annoncée ± %.0f m",fix.horizontalAccuracy)
+        if let p = remembered {
+            let distance = fix.distance(from:CLLocation(latitude:p.latitude,longitude:p.longitude))
+            message += String(format:"\nÉcart au dernier point demandé %.0f m",distance)
+        }
+        message += "\n\nCette mesure ne confirme pas la position affichée dans les autres apps."
+        if presentedViewController == nil {alert(message)} else {showStatus("Mesure iOS · "+format(fix.coordinate))}
+    }
+
+
     private func enter(){
         guard motion else { return }
         let parts = [panel as UIView,pad]
@@ -131,7 +315,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
             ring.isUserInteractionEnabled = false
             ring.layer.borderWidth = 1.6
             ring.layer.cornerRadius = 16
-            ring.layer.borderColor = UIColor.systemBlue.cgColor
+            ring.layer.borderColor = accent.cgColor
             ring.backgroundColor = UIColor.systemCyan.withAlphaComponent(0.16)
             ring.alpha = 0.9
             map.addSubview(ring)
@@ -146,8 +330,13 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         UISelectionFeedbackGenerator().selectionChanged()
         fold.accessibilityLabel = collapsed ? "Développer la fiche":"Réduire la fiche"
         let changes = {
-            self.transport.isHidden = self.collapsed
-            self.slider.isHidden = self.collapsed
+            self.transport.isHidden = self.collapsed || self.total == 0
+            self.pad.isHidden = self.collapsed
+            self.speedPanel.isHidden = self.collapsed
+            self.info.isHidden = self.collapsed
+            self.status.isHidden = self.collapsed
+            self.recall.isHidden = self.collapsed || self.remembered == nil
+            self.slider.isHidden = self.collapsed || self.total == 0
             self.fold.transform = CGAffineTransform(rotationAngle:self.collapsed ? .pi:0)
             self.view.layoutIfNeeded()
         }
@@ -155,8 +344,43 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
             UIView.animate(withDuration:0.52,delay:0,usingSpringWithDamping:0.86,initialSpringVelocity:0.25,options:[.beginFromCurrentState,.allowUserInteraction],animations:changes,completion:nil)
         } else {changes()}
     }
-    @objc private func swipeCard(_ g:UISwipeGestureRecognizer){
-        if (g.direction == .down) != collapsed {changePanel()}
+    func gestureRecognizerShouldBegin(_ gestureRecognizer:UIGestureRecognizer) -> Bool {
+        guard let pan = gestureRecognizer as? UIPanGestureRecognizer else {return true}
+        let v = pan.velocity(in:view)
+        return abs(v.y) > abs(v.x)*1.2
+    }
+    func gestureRecognizer(_ gestureRecognizer:UIGestureRecognizer, shouldReceive touch:UITouch) -> Bool {
+        var node = touch.view
+        while let v = node, v !== panel {
+            if v is UISlider || v is UISegmentedControl {return false}
+            node = v.superview
+        }
+        return true
+    }
+    @objc private func dragPanel(_ pan:UIPanGestureRecognizer){
+        let delta = pan.translation(in:view).y
+        let speedY = pan.velocity(in:view).y
+        if pan.state == .began || pan.state == .changed {
+            if !motion {return}
+            let resistance:CGFloat = (collapsed ? delta < 0 : delta > 0) ? 0.65 : 0.18
+            let y = min(64,max(-64,delta * resistance))
+            panel.transform = CGAffineTransform(translationX:0,y:y)
+            if !collapsed {
+                pad.transform = panel.transform
+                speedPanel.transform = panel.transform
+            }
+            return
+        }
+        let travel = delta + speedY*0.12
+        if pan.state == .ended && (collapsed ? travel < -35 : travel > 35) {changePanel()}
+        let reset = {
+            self.panel.transform = .identity
+            self.speedPanel.transform = .identity
+            self.pad.transform = .identity
+        }
+        if motion {
+            UIView.animate(withDuration:0.42,delay:0,usingSpringWithDamping:0.84,initialSpringVelocity:0.2,options:[.beginFromCurrentState,.allowUserInteraction],animations:reset,completion:nil)
+        } else {reset()}
     }
     func mapView(_ mapView:MKMapView,viewFor annotation:MKAnnotation)->MKAnnotationView? {
         guard let pin = annotation as? MKPointAnnotation else {return nil}
@@ -165,7 +389,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         v.annotation = pin
         let cursor = pin === marker
         let finish = pin.title == "Arrivée"
-        v.markerTintColor = cursor ? .systemBlue : (finish ? .systemIndigo : .systemOrange)
+        v.markerTintColor = cursor ? .systemTeal : (finish ? .systemIndigo : .systemOrange)
         v.glyphImage = UIImage(systemName:cursor ? "location.fill" : (finish ? "flag.fill":"mappin"))
         v.titleVisibility = .hidden
         v.displayPriority = cursor ? .required : .defaultHigh
@@ -192,7 +416,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
     let play = UIButton(type: .system)
     let speed = UISegmentedControl(items: ["5", "20", "50", "90", "150"])
     let slider = UISlider()
-    let panel = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    let panel = UIView()
     let pad = UIView()
     let knob = UIView()
     let marker = MKPointAnnotation()
@@ -202,8 +426,8 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
     var firstAppearance = true
     override func viewDidAppear(_ animated:Bool) {
         super.viewDidAppear(animated)
-        pendingPin = nil
         guard firstAppearance else {return}
+        pendingPin = nil
         firstAppearance = false
         enter()
         view.layoutIfNeeded()
@@ -215,7 +439,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
             }
         }
         #if targetEnvironment(simulator)
-        if ProcessInfo.processInfo.environment["GHOST_CHECK"] == "1" {
+        if ProcessInfo.processInfo.environment["GHSTX_CHECK"] == "1" {
             DispatchQueue.main.asyncAfter(deadline:.now()+1) { [weak self] in self?.runChecks() }
         }
         #endif
@@ -264,27 +488,31 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         map.isRotateEnabled = false
         map.isPitchEnabled = false
         view.addSubview(map)
-        view.tintColor = .systemBlue
+        overrideUserInterfaceStyle = .dark
+        view.tintColor = .white
+        map.overrideUserInterfaceStyle = .dark
+        map.pointOfInterestFilter = .excludingAll
+        map.showsBuildings = true
         let press = UILongPressGestureRecognizer(target:self,action:#selector(drop(_:)))
         press.minimumPressDuration = 0.48
         map.addGestureRecognizer(press)
         let title = UILabel()
-        title.text = "GHOST"
-        title.font = .systemFont(ofSize:16,weight:.black)
-        title.accessibilityLabel = "Ghost"
+        title.text = "GHSTX"
+        title.font = .systemFont(ofSize:17,weight:.bold)
+        title.accessibilityLabel = "GHSTX"
         title.setContentCompressionResistancePriority(.required, for:.horizontal)
         search.placeholder = "Lieu ou coordonnées"
         search.searchBarStyle = .minimal
         search.delegate = self
         search.returnKeyType = .search
-        let more = icon("ellipsis.circle","Options"){ [weak self] in self?.menu() }
-        let top = UIVisualEffectView(effect:UIBlurEffect(style:.systemChromeMaterial))
+        let more = icon("ellipsis","Options"){ [weak self] in self?.menu() }
+        let top = UIView()
         let bar = stack([title,search,more])
         bar.spacing = 1
-        top.contentView.addSubview(bar)
+        top.addSubview(bar)
         search.heightAnchor.constraint(equalToConstant:48).isActive = true
-        glass(top,radius:28)
-        glass(panel,radius:32)
+        style(top,radius:26)
+        style(panel,radius:25)
         search.searchTextField.font = .systemFont(ofSize:16)
         search.searchTextField.backgroundColor = .clear
         search.searchTextField.clearButtonMode = .whileEditing
@@ -301,20 +529,35 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         let fitButton = icon("arrow.up.left.and.arrow.down.right","Cadrer le trajet"){ [weak self] in self?.fit() }
         star.widthAnchor.constraint(equalToConstant:40).isActive = true
         fitButton.widthAnchor.constraint(equalToConstant:40).isActive = true
-        mode.textColor = .systemBlue
+        mode.textColor = accent
         mode.font = .systemFont(ofSize:11,weight:.bold)
         fold.setImage(UIImage(systemName:"chevron.down"),for:.normal)
         fold.accessibilityLabel = "Réduire la fiche"
         fold.widthAnchor.constraint(equalToConstant:42).isActive = true
         fold.heightAnchor.constraint(equalToConstant:36).isActive = true
         fold.addTarget(self,action:#selector(changePanel),for:.touchUpInside)
-        let eyebrow = stack([mode,UIView(),fold])
-        for direction: UISwipeGestureRecognizer.Direction in [.up,.down] {
-            let g = UISwipeGestureRecognizer(target:self,action:#selector(swipeCard(_:)))
-            g.direction = direction
-            eyebrow.addGestureRecognizer(g)
-        }
+        let verify = icon("scope","Vérifier la position iOS"){ [weak self] in self?.verifyLocation() }
+        verify.widthAnchor.constraint(equalToConstant:44).isActive = true
+        let eyebrow = stack([mode,UIView(),verify,fold])
+        let drag = UIPanGestureRecognizer(target:self,action:#selector(dragPanel(_:)))
+        drag.delegate = self
+        drag.maximumNumberOfTouches = 1
+        panel.addGestureRecognizer(drag)
+        let handle = UIView()
+        handle.backgroundColor = UIColor.white.withAlphaComponent(0.34)
+        handle.layer.cornerRadius = 2
+        handle.translatesAutoresizingMaskIntoConstraints = false
+        panel.addSubview(handle)
+        NSLayoutConstraint.activate([
+            handle.topAnchor.constraint(equalTo:panel.topAnchor,constant:7),
+            handle.centerXAnchor.constraint(equalTo:panel.centerXAnchor),
+            handle.heightAnchor.constraint(equalToConstant:4),
+            handle.widthAnchor.constraint(equalToConstant:38)
+        ])
         let heading = stack([label,star,fitButton])
+        mode.adjustsFontSizeToFitWidth = true
+        mode.minimumScaleFactor = 0.7
+        label.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
         label.setContentHuggingPriority(.defaultLow,for:.horizontal)
         card.axis = .vertical
         card.spacing = 3
@@ -331,8 +574,8 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         units.text = "km/h"
         units.font = .systemFont(ofSize:12)
         units.setContentCompressionResistancePriority(.required,for:.horizontal)
-        play.backgroundColor = .systemBlue
-        play.tintColor = .white
+        play.backgroundColor = .white
+        play.tintColor = .black
         play.layer.cornerRadius = 20
         let playHeight = play.heightAnchor.constraint(equalToConstant:40)
         playHeight.priority = .defaultHigh
@@ -340,17 +583,40 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         transport.spacing = 8
         transport.alignment = .center
         [play,speed,units].forEach { transport.addArrangedSubview($0) }
-        [eyebrow,heading,info,slider,transport].forEach { card.addArrangedSubview($0) }
+        actionButton(sendButton,"Envoyer","arrow.up",primary:true){ [weak self] in
+            guard let self = self else {return}
+            if let p = self.target {self.confirmSend(p)} else {self.setup()}
+        }
+        actionButton(clearButton,"GPS réel","location"){ [weak self] in self?.confirmSend(nil) }
+        actionButton(addButton,"Étape","plus"){ [weak self] in self?.addStop() }
+        let actions = stack([sendButton,addButton,clearButton])
+        actions.distribution = .fillEqually
+        status.textColor = .secondaryLabel
+        status.font = .systemFont(ofSize:12,weight:.medium)
+        status.adjustsFontSizeToFitWidth = true
+        status.minimumScaleFactor = 0.72
+        status.text = "Maintiens la carte pour choisir une position"
+        status.numberOfLines = 2
+        status.lineBreakMode = .byWordWrapping
+        recall.titleLabel?.font = .systemFont(ofSize:12,weight:.semibold)
+        recall.contentHorizontalAlignment = .leading
+        recall.tintColor = accent
+        recall.titleLabel?.adjustsFontSizeToFitWidth = true
+        recall.addAction(UIAction { [weak self] _ in self?.restorePoint() },for:.touchUpInside)
+        refreshRecall()
+        [eyebrow,heading,info,slider,transport,actions,recall,status].forEach { card.addArrangedSubview($0) }
+        card.setCustomSpacing(12,after:transport)
+        card.setCustomSpacing(8,after:actions)
         card.setCustomSpacing(8,after:info)
         card.setCustomSpacing(9,after:slider)
-        panel.contentView.addSubview(card)
-        pad.backgroundColor = .secondarySystemBackground.withAlphaComponent(0.93)
+        panel.addSubview(card)
+        pad.backgroundColor = surface
         pad.layer.cornerRadius = 38
         pad.layer.shadowOpacity = 0.16
         pad.layer.shadowRadius = 12
         pad.layer.shadowOffset = CGSize(width:0,height:4)
         pad.layer.borderWidth = 1
-        pad.layer.borderColor = UIColor.white.withAlphaComponent(0.56).cgColor
+        pad.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
         for i in 0..<12 {
             let angle = CGFloat(i) * .pi / 6
             let side:CGFloat = i % 3 == 0 ? 4:2
@@ -360,20 +626,20 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
             dot.center = CGPoint(x:38+30*sin(angle),y:38+30*cos(angle))
             pad.addSubview(dot)
         }
-        knob.backgroundColor = .systemBlue
+        knob.backgroundColor = accent
         knob.frame = CGRect(x:23,y:23,width:30,height:30)
         knob.layer.cornerRadius = 15
-        knob.layer.shadowColor = UIColor.systemBlue.cgColor
+        knob.layer.shadowColor = accent.cgColor
         knob.layer.shadowOpacity = 0.45
         knob.layer.shadowRadius = 6
         knob.layer.shadowOffset = CGSize(width:0,height:2)
         pad.addSubview(knob)
         pad.addGestureRecognizer(UIPanGestureRecognizer(target:self,action:#selector(steer(_:))))
         pad.accessibilityLabel = "Déplacer le repère"
-        let speedPanel = UIVisualEffectView(effect:UIBlurEffect(style:.systemChromeMaterial))
-        glass(speedPanel,radius:22)
-        let selected = defaults.integer(forKey:"stick-speed")
-        boost.selectedSegmentIndex = multipliers.indices.contains(selected) ? selected : 0
+        speedPanel.isHidden = false
+        style(speedPanel,radius:19)
+        let savedSpeed = defaults.integer(forKey:"stick-speed")
+        boost.selectedSegmentIndex = multipliers.indices.contains(savedSpeed) ? savedSpeed : 0
         boost.accessibilityLabel = "Accélération du joystick uniquement"
         boost.addTarget(self,action:#selector(setBoost),for:.valueChanged)
         speed.addTarget(self,action:#selector(refreshVelocity),for:.valueChanged)
@@ -389,7 +655,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         speedBox.axis = .vertical
         speedBox.spacing = 5
         speedBox.translatesAutoresizingMaskIntoConstraints = false
-        speedPanel.contentView.addSubview(speedBox)
+        speedPanel.addSubview(speedBox)
         for v in [top,panel,pad,speedPanel] { view.addSubview(v);v.translatesAutoresizingMaskIntoConstraints = false }
         bar.translatesAutoresizingMaskIntoConstraints = false
         card.translatesAutoresizingMaskIntoConstraints = false
@@ -407,7 +673,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
             panel.bottomAnchor.constraint(equalTo:safe.bottomAnchor,constant:-28),
             card.leadingAnchor.constraint(equalTo:panel.leadingAnchor,constant:17),
             card.trailingAnchor.constraint(equalTo:panel.trailingAnchor,constant:-17),
-            card.topAnchor.constraint(equalTo:panel.topAnchor,constant:5),
+            card.topAnchor.constraint(equalTo:panel.topAnchor,constant:12),
             card.bottomAnchor.constraint(equalTo:panel.bottomAnchor,constant:-13),
             speedPanel.centerYAnchor.constraint(equalTo:pad.centerYAnchor),
             speedPanel.leadingAnchor.constraint(equalTo:pad.trailingAnchor,constant:10),
@@ -443,16 +709,16 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
     func menuSheet(_ title:String,_ text:String? = nil) -> UIAlertController {
         pause()
         let a = UIAlertController(title:title,message:text,preferredStyle:.actionSheet)
-        a.addAction(UIAlertAction(title:"Annuler",style:.cancel){ [weak self] _ in self?.pendingPin = nil })
+        a.addAction(UIAlertAction(title:"Annuler",style:.cancel){ _ in })
         a.popoverPresentationController?.sourceView = panel
         a.popoverPresentationController?.sourceRect = panel.bounds
         return a
     }
     func item(_ a:UIAlertController,_ title:String,_ action:@escaping ()->Void) {
-        a.addAction(UIAlertAction(title:title,style:.default){[weak self] _ in self?.pendingPin = nil;action()})
+        a.addAction(UIAlertAction(title:title,style:.default){_ in action()})
     }
     func alert(_ message:String){
-        let a = UIAlertController(title:"GHOST",message:message,preferredStyle:.alert)
+        let a = UIAlertController(title:"GHSTX",message:message,preferredStyle:.alert)
         a.addAction(UIAlertAction(title:"OK",style:.default))
         present(a,animated:true)
     }
@@ -469,16 +735,15 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         request = nil
         UIImpactFeedbackGenerator(style:.light).impactOccurred()
         ripple(at:p)
+        pause()
+        selected = p
         let preview = MKPointAnnotation()
         preview.coordinate = p
         map.addAnnotation(preview)
-        let a = menuSheet("Repère",format(p)+"\nCette position reste dans GHOST.")
         pendingPin = preview
-        item(a,"Définir la position dans GHOST"){ self.replace([p]);self.map.setCenter(p,animated:true) }
-        if gps.count < 5000 { item(a,"Ajouter une étape"){self.replace(self.gps+[p])} }
-        item(a,"Enregistrer le lieu"){self.save([p])}
-        item(a,"Copier les coordonnées"){UIPasteboard.general.string = self.format(p)}
-        present(a,animated:true)
+        showStatus("Point choisi · Envoyer ouvre TLocation")
+        update()
+        pop(sendButton)
     }
     func searchBarSearchButtonClicked(_ searchBar:UISearchBar){
         searchBar.resignFirstResponder()
@@ -514,7 +779,12 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
     }
     func menu(){
         search.resignFirstResponder()
-        let a = menuSheet("GHOST","La simulation reste dans GHOST et s’arrête en arrière-plan.")
+        let a = menuSheet("GHSTX","Point fixe via TLocation. Trajets et joystick servent à choisir le point. Pas de diffusion continue.")
+        item(a,"Configurer TLocation"){self.setup()}
+        item(a,"Vérifier la position iOS"){self.verifyLocation()}
+        if self.remembered != nil {item(a,"Dernier point transmis"){self.restorePoint()}}
+        if let p = target {item(a,"Copier les coordonnées"){UIPasteboard.general.string = self.format(p)}}
+        if selected != nil {item(a,"Retirer le repère"){self.deselect()}}
         item(a,"Lieux et trajets"){self.saved()}
         item(a,"Retirer la dernière étape"){if !self.gps.isEmpty {self.replace(Array(self.gps.dropLast()))}}
         item(a,"Revenir au départ"){self.progress = 0;self.manual = nil;self.update()}
@@ -526,11 +796,11 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         present(a,animated:true)
     }
     func save(_ explicit:[Point]? = nil){
-        let ps = explicit ?? gps
+        let ps = explicit ?? (selected.map {[$0]} ?? gps)
         guard !ps.isEmpty else {alert("Appuie longuement sur la carte pour choisir un point.");return}
         let a = UIAlertController(title:"Ajouter aux favoris",message:nil,preferredStyle:.alert)
         a.addTextField { $0.placeholder = "Nom" }
-        a.addAction(UIAlertAction(title:"Annuler",style:.cancel){ [weak self] _ in self?.pendingPin = nil })
+        a.addAction(UIAlertAction(title:"Annuler",style:.cancel){ _ in })
         a.addAction(UIAlertAction(title:"Enregistrer",style:.default){[weak a] _ in
             let s = a?.textFields?.first?.text ?? ""
             self.library.insert(Trip(s.isEmpty ? self.format(ps[0]):String(s.prefix(60)),ps),at:0)
@@ -555,6 +825,8 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
     func replace(_ ps:[Point]){
         guard ps.count <= 5000, ps.allSatisfy(usable) else {alert("Trajet invalide ou plus de 5 000 étapes.");return}
         pause()
+        selected = nil
+        pendingPin = nil
         gps = ps
         progress = 0
         manual = nil
@@ -574,6 +846,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         update()
     }
     func fit(){
+        if let p = selected {map.setCenter(p,animated:motion);return}
         guard map.bounds.height > 0, map.bounds.width > 0 else {return}
         if let line = map.overlays.first, total > 0 {
             var rect = line.boundingMapRect
@@ -585,7 +858,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
     func mapView(_ mapView:MKMapView,rendererFor overlay:MKOverlay)->MKOverlayRenderer {
         guard let line = overlay as? MKPolyline else {return MKOverlayRenderer(overlay:overlay)}
         let r = MKPolylineRenderer(polyline:line)
-        r.strokeColor = .systemBlue
+        r.strokeColor = accent
         r.lineWidth = 5.5
         animateLine(r)
         return r
@@ -609,9 +882,10 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         }else{knob.transform = .identity}
         update()
     }
-    @objc func scrub(){stopClock();running = false;manual = nil;progress = Double(slider.value)*total;update()}
+    @objc func scrub(){selected = nil;pendingPin = nil;stopClock();running = false;manual = nil;progress = Double(slider.value)*total;update()}
     @objc func toggle(){
         guard total>0 else {alert("Ajoute deux étapes distinctes par appui long sur la carte.");return}
+        deselect()
         manual = nil
         if progress>=total {progress = 0}
         running.toggle()
@@ -623,11 +897,13 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
     @objc func steer(_ g:UIPanGestureRecognizer){
         switch g.state {
         case .began,.changed:
-            if gps.isEmpty {replace([map.centerCoordinate])}
+            let origin = selected ?? current
+            if gps.isEmpty {replace([origin])}
+            if selected != nil {deselect()}
             guard !gps.isEmpty else {return}
             running = false
             startClock()
-            manual = current
+            if manual == nil {manual = origin}
             let v = g.translation(in:pad),n = max(22,hypot(v.x,v.y))
             steering = CGPoint(x:v.x/n,y:v.y/n)
             knob.transform = CGAffineTransform(translationX:22*steering.x,y:22*steering.y)
@@ -656,12 +932,18 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         update()
     }
     func update(){
-        label.text = gps.isEmpty ? "Choisir un lieu":format(current)
+        let picked = target
+        label.text = picked.map {format($0)} ?? "Choisir un lieu"
         let km = String(format:"%.2f km",total/1000)
-        info.text = gps.isEmpty ? "Appui long sur la carte pour commencer" : (gps.count == 1 ? "Position simulée dans GHOST uniquement" : "\(gps.count) étapes  ·  "+km+(repeatRoute ? "  ·  Boucle":""))
+        info.text = total > 0 ? "\(gps.count) étapes · \(km) · lecture locale" : "Point fixe via TLocation · position à vérifier"
+        if selected != nil { info.text = "Point prêt à transmettre à TLocation" }
+        addButton.isHidden = selected == nil
+        sendButton.setTitle(picked == nil ? "  Configurer":"  Envoyer",for:.normal)
+        transport.isHidden = collapsed || total == 0
+        slider.isHidden = collapsed || total == 0
+        mode.text = running ? "LECTURE LOCALE" : (selected == nil ? "POSITION IPHONE":"REPÈRE SÉLECTIONNÉ")
+        mode.textColor = accent
         if lastPlaying != running || lastCount != gps.count {
-            mode.text = running ? "●   LECTURE  ·  APERÇU LOCAL" : "◉   APERÇU LOCAL"
-            mode.textColor = running ? .systemGreen:.systemBlue
             if lastPlaying != nil && lastPlaying != running {pop(play)}
             if lastCount >= 0 && lastCount != gps.count && motion {
                 UIView.transition(with:label,duration:0.23,options:[.transitionCrossDissolve,.allowUserInteraction],animations:{self.label.layoutIfNeeded()},completion:nil)
@@ -700,8 +982,8 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
     func exportGPX(){
         guard !gps.isEmpty else {alert("Ajoute un repère.");return}
         let body = gps.map { "<trkpt lat=\"\($0.latitude)\" lon=\"\($0.longitude)\"/>" }.joined(separator:"\n")
-        let xml = "<gpx version=\"1.1\" creator=\"GHOST\" xmlns=\"http://www.topografix.com/GPX/1/1\"><trk><trkseg>"+body+"</trkseg></trk></gpx>"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("GHOST.gpx")
+        let xml = "<gpx version=\"1.1\" creator=\"GHSTX\" xmlns=\"http://www.topografix.com/GPX/1/1\"><trk><trkseg>"+body+"</trkseg></trk></gpx>"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("GHSTX.gpx")
         do {try xml.write(to:url,atomically:true,encoding:.utf8)}catch{alert("Échec de l’exportation.");return}
         let a = UIActivityViewController(activityItems:[url],applicationActivities:nil)
         a.popoverPresentationController?.sourceView = panel
@@ -713,12 +995,22 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
 extension Studio {
     func runChecks() {
         let env = ProcessInfo.processInfo.environment
-        let phase = env["GHOST_PHASE"] ?? ""
+        let phase = env["GHSTX_PHASE"] ?? ""
         precondition(view.window != nil && map.bounds.width > 0 && map.bounds.height > 0)
         precondition(windowSceneReady)
         let a = Point(latitude:45.5017,longitude:-73.5673)
         let b = Point(latitude:45.504,longitude:-73.566)
+        precondition(externalURL(nil)?.absoluteString == "tlocation://clear-location")
+        precondition(externalURL(Point(latitude:45.5,longitude:-73.25))?.absoluteString == "tlocation://simulate-location?lat=45.5000000&lon=-73.2500000")
+        precondition(externalURL(Point(latitude:92,longitude:0)) == nil)
         if phase == "restore" {
+            precondition(remembered?.latitude == a.latitude)
+            changePanel()
+            precondition(collapsed && pad.isHidden && speedPanel.isHidden)
+            changePanel()
+            precondition(!collapsed && !pad.isHidden)
+            defaults.removeObject(forKey:holdKey)
+            refreshRecall()
             precondition(gps.count == 2 && total > 100 && abs(current.latitude-a.latitude) < 0.00001)
             precondition(!running && timer == nil)
         } else {
@@ -772,6 +1064,11 @@ extension Studio {
             repeatRoute = false
             replace([])
             precondition(gps.isEmpty && !play.isEnabled)
+            choose(a)
+            precondition(selected?.latitude == a.latitude)
+            addStop()
+            precondition(gps.count == 1 && selected == nil)
+            record(a)
             replace([a,b])
             fit()
         }
@@ -781,7 +1078,7 @@ extension Studio {
             do {try Data("OK".utf8).write(to:file,options:.atomic)} catch {fatalError("Could not write test result")}
         }
     }
-    var windowSceneReady: Bool { view.window?.windowScene?.delegate is GhostSceneDelegate }
+    var windowSceneReady: Bool { view.window?.windowScene?.delegate is GHSTXSceneDelegate }
 }
 #endif
 

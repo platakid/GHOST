@@ -1,6 +1,6 @@
 workflows:
-  ghost-ios:
-    name: GHOST 0.2 - iPhone
+  ghstx-ios:
+    name: GHSTX 0.3 - iPhone
     instance_type: mac_mini_m2
     max_build_duration: 35
     environment:
@@ -14,16 +14,16 @@ workflows:
           python3 - <<'PY'
           import plistlib
           p=plistlib.load(open("Info.plist","rb"))
-          assert p["UIApplicationSceneManifest"]["UISceneConfigurations"]["UIWindowSceneSessionRoleApplication"][0]["UISceneDelegateClassName"]=="GhostSceneDelegate"
-          assert p["CFBundleVersion"]=="2"
+          assert p["UIApplicationSceneManifest"]["UISceneConfigurations"]["UIWindowSceneSessionRoleApplication"][0]["UISceneDelegateClassName"]=="GHSTXSceneDelegate"
+          assert p["CFBundleVersion"]=="3"
           PY
-          APP=Simulator/GHOST.app
+          APP=Simulator/GHSTX.app
           mkdir -p "$APP"
           cp Info.plist "$APP/"
           /usr/libexec/PlistBuddy -c 'Set :CFBundleSupportedPlatforms:0 iPhoneSimulator' "$APP/Info.plist"
           xcrun --sdk macosx swift Icon.swift "$APP"
           SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
-          xcrun --sdk iphonesimulator swiftc -swift-version 5 -module-name Ghost -parse-as-library -sdk "$SDK" -target arm64-apple-ios16.0-simulator -O -g -framework UIKit -framework MapKit -framework UniformTypeIdentifiers Ghost.swift -o "$APP/GHOST"
+          xcrun --sdk iphonesimulator swiftc -swift-version 5 -module-name GHSTX -parse-as-library -sdk "$SDK" -target arm64-apple-ios16.0-simulator -O -g -framework CoreLocation -framework UIKit -framework MapKit -framework UniformTypeIdentifiers Ghost.swift -o "$APP/GHSTX"
           codesign --force --sign - "$APP"
       - name: Launch twice on iOS 27 and verify map and route state
         script: |
@@ -96,13 +96,13 @@ workflows:
           def check(device):
               results = qa / "results.txt"
               results.write_text("")
-              sim("install",device,"Simulator/GHOST.app")
+              sim("install",device,"Simulator/GHSTX.app")
               data = Path(sim("get_app_container",device,app,"data").strip())
               for phase,theme in [("first","light"),("restore","dark")]:
                   sim("ui",device,"appearance",theme)
                   marker = data / "Documents" / ("passed-"+phase)
                   if marker.exists(): marker.unlink()
-                  env = dict(os.environ,SIMCTL_CHILD_GHOST_CHECK="1",SIMCTL_CHILD_GHOST_PHASE=phase)
+                  env = dict(os.environ,SIMCTL_CHILD_GHSTX_CHECK="1",SIMCTL_CHILD_GHSTX_PHASE=phase)
                   output = sim("launch",device,app,env=env)
                   print(output,flush=True)
                   match = re.search(re.escape(app)+r":\s*(\d+)",output)
@@ -111,10 +111,10 @@ workflows:
                   for _ in range(75):
                       if marker.is_file() and marker.read_text()=="OK": break
                       time.sleep(1)
-                  else: raise RuntimeError("GHOST did not confirm "+phase)
+                  else: raise RuntimeError("GHSTX did not confirm "+phase)
                   time.sleep(3)
                   os.kill(pid,0)
-                  screenshot(device,"GHOST-"+theme)
+                  screenshot(device,"GHSTX-"+theme)
                   sim("terminate",device,app)
                   with results.open("a") as f: print("PASS",phase,theme,file=f)
                   print("PASS",phase,theme,flush=True)
@@ -127,9 +127,9 @@ workflows:
                   screenshot(device,"failure")
                   try:
                       logs = sim("spawn",device,"log","show","--style","compact","--last","3m",
-                                 "--predicate",'process == "GHOST"',timeout=30)
+                                 "--predicate",'process == "GHSTX"',timeout=30)
                       (qa / "launch.log").write_text(logs)
-                      for p in (Path.home()/"Library/Logs/DiagnosticReports").glob("GHOST*.ips"):
+                      for p in (Path.home()/"Library/Logs/DiagnosticReports").glob("GHSTX*.ips"):
                           shutil.copy2(p,qa)
                   except Exception as err:
                       print("Diagnostics incomplete",err)
@@ -144,21 +144,21 @@ workflows:
           grep -q 'PASS first light' QA/results.txt
           grep -q 'PASS restore dark' QA/results.txt
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          APP=Payload/GHOST.app
+          APP=Payload/GHSTX.app
           mkdir -p "$APP"
           cp Info.plist "$APP/"
-          cp Simulator/GHOST.app/AppIcon*.png "$APP/"
-          xcrun --sdk iphoneos swiftc -swift-version 5 -module-name Ghost -parse-as-library -sdk "$SDK" -target arm64-apple-ios16.0 -O -g -framework UIKit -framework MapKit -framework UniformTypeIdentifiers -Xlinker -no_adhoc_codesign Ghost.swift -o "$APP/GHOST"
-          xcrun lipo -verify_arch arm64 "$APP/GHOST"
-          xcrun dwarfdump --uuid "$APP/GHOST" > QA/build-uuid.txt
-          xcrun dsymutil "$APP/GHOST" -o GHOST.dSYM
-          zip -qr GHOST-symbols.zip GHOST.dSYM
-          zip -qr GHOST-0.2-unsigned.ipa Payload
-          unzip -t GHOST-0.2-unsigned.ipa
-          shasum -a 256 GHOST-0.2-unsigned.ipa > GHOST.sha256
+          cp Simulator/GHSTX.app/AppIcon*.png "$APP/"
+          xcrun --sdk iphoneos swiftc -swift-version 5 -module-name GHSTX -parse-as-library -sdk "$SDK" -target arm64-apple-ios16.0 -O -g -framework CoreLocation -framework UIKit -framework MapKit -framework UniformTypeIdentifiers -Xlinker -no_adhoc_codesign Ghost.swift -o "$APP/GHSTX"
+          xcrun lipo -verify_arch arm64 "$APP/GHSTX"
+          xcrun dwarfdump --uuid "$APP/GHSTX" > QA/build-uuid.txt
+          xcrun dsymutil "$APP/GHSTX" -o GHSTX.dSYM
+          zip -qr GHSTX-symbols.zip GHSTX.dSYM
+          zip -qr GHSTX-0.3-unsigned.ipa Payload
+          unzip -t GHSTX-0.3-unsigned.ipa
+          shasum -a 256 GHSTX-0.3-unsigned.ipa > GHSTX.sha256
     artifacts:
-      - GHOST-0.2-unsigned.ipa
-      - GHOST.sha256
-      - GHOST-symbols.zip
+      - GHSTX-0.3-unsigned.ipa
+      - GHSTX.sha256
+      - GHSTX-symbols.zip
       - QA/*
 
