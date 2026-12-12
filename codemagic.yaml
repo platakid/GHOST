@@ -1,6 +1,6 @@
 workflows:
   ghstx-ios:
-    name: GHSTX 0.4 - iPhone
+    name: GHSTX 0.4 - iPhone (LLVM fix)
     instance_type: mac_mini_m2
     max_build_duration: 35
     environment:
@@ -161,8 +161,16 @@ workflows:
           mv Engine/libem_proxy.a ./libem_proxy.a
           python3 prepare_ghstx.py Engine
           xcrun lipo -verify_arch arm64 libem_proxy.a
-          xcrun nm -gU libem_proxy.a > QA/em-symbols.txt
-          grep -q '_start_emotional_damage' QA/em-symbols.txt
+          # Apple nm cannot decode the LLVM 22 bitcode in some Rust archive members.
+          # Check the pinned archive without decoding bitcode. The device linker
+          # must resolve the entry point through -u and the Swift call site.
+          python3 - <<'PY'
+          from pathlib import Path
+          archive = Path('libem_proxy.a').read_bytes()
+          if not archive.startswith(b'!<arch>\n') or b'_start_emotional_damage\x00' not in archive:
+              raise SystemExit('EMProxy archive or entry point missing')
+          print('EMProxy archive preflight passed. Native link required next.')
+          PY
           xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios17.4 -D GHSTX_DEVICE -typecheck Ghost.swift
           zip -qr GHSTX-sources.zip Engine Ghost.swift Icon.swift Info.plist prepare_ghstx.py LICENSE NOTICE.md codemagic.yaml GHSTX.conf
       - name: Build GHSTX with the native engine on iPhone
@@ -174,7 +182,7 @@ workflows:
             CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" \
             IPHONEOS_DEPLOYMENT_TARGET=17.4 MARKETING_VERSION=0.4.0 CURRENT_PROJECT_VERSION=4 \
             SWIFT_OBJC_BRIDGING_HEADER="$PWD/Engine/GHSTXLoopback.h" \
-            OTHER_LDFLAGS='$(inherited) "$(PROJECT_DIR)/../libem_proxy.a" -framework Security -framework SystemConfiguration' \
+            OTHER_LDFLAGS='$(inherited) -Wl,-u,_start_emotional_damage "$(PROJECT_DIR)/../libem_proxy.a" -framework Security -framework SystemConfiguration' \
             build | tee QA/build.log
           APP=Payload/GHSTX.app
           mkdir -p Payload
