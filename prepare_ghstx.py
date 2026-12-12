@@ -86,7 +86,7 @@ text=project.read_text()
 assert 'PBXFileSystemSynchronizedRootGroup' in text
 text=text.replace('INFOPLIST_KEY_CFBundleDisplayName = TLocation;', 'INFOPLIST_KEY_CFBundleDisplayName = GHSTX;')
 text=text.replace('PRODUCT_BUNDLE_IDENTIFIER = vn.truongkma.tlocation;', 'PRODUCT_BUNDLE_IDENTIFIER = ca.ghost.routestudio;')
-text=text.replace('SWIFT_VERSION = 5.0;', 'SWIFT_VERSION = 5.0;\n\t\t\t\tOTHER_SWIFT_FLAGS = "$(inherited) -D GHSTX_DEVICE";')
+text=text.replace('SWIFT_VERSION = 5.0;', 'SWIFT_VERSION = 5.0;\n\t\t\t\tOTHER_SWIFT_FLAGS = "$(inherited) -D GHSTX_DEVICE -D GHSTX_CELL";')
 project.write_text(text)
 
 
@@ -98,7 +98,7 @@ edit(src/'App/TLocationApp.swift',[('        AppBootstrapper.configure()', '''  
 p=src/'Views/RootView.swift'
 s=p.read_text().replace("https://apps.apple.com/us/app/localdevvpn/id6755608044","https://apps.apple.com/ca/app/wireguard/id1441195209")
 s=s.replace('        URL(string: "stosvpn://")!,\n','')
-s=s.replace('Open LocalDevVPN and connect the VPN, and make sure Wi-Fi is joined to a network.', 'Active le tunnel GHSTX dans WireGuard, connecte le Wi-Fi puis réessaie.').replace('Open LocalDevVPN", systemImage:', 'WireGuard sur l’App Store", systemImage:')
+s=s.replace('Open LocalDevVPN and connect the VPN, and make sure Wi-Fi is joined to a network.', 'Active le tunnel GHSTX dans WireGuard, puis réessaie ou utilise Données mobiles dans le menu GHSTX.').replace('Open LocalDevVPN", systemImage:', 'WireGuard sur l’App Store", systemImage:')
 p.write_text(s)
 # Keep the display name consistent in localized InfoPlist entries.
 import json
@@ -107,3 +107,28 @@ data=json.loads(loc.read_text())
 data['strings'].pop('CFBundleDisplayName',None)
 loc.write_text(json.dumps(data,ensure_ascii=False,indent=2))
 
+
+# Native-only dependencies are typechecked by the actual iPhone build.
+shutil.copyfile(BASE/'MobileStart.swift',src/'MobileStart.swift')
+edit(src/'Views/RootView.swift',[('            startTunnelInBackground()','            startTunnelInBackground(showErrorUI: false)')])
+bridge=src/'Device/IdeviceFFIBridge.swift'
+with bridge.open('a',encoding='utf8') as f:
+    f.write("""
+
+// Called only on LocationSimulationCommandQueue, never opens a replacement tunnel.
+func ghstxCheckOpenSession(_ lat: Double, _ lon: Double) -> Bool {
+    dispatchPrecondition(condition: .onQueue(LocationSimulationCommandQueue.shared))
+    guard let handle = LocationSimulationState.locationSimulation else { return false }
+    if let error = location_simulation_set(handle, lat, lon) {
+        idevice_error_free(error)
+        return false
+    }
+    return true
+}
+""")
+
+edit(src/'Views/MapSelectionView.swift',[("                    onFailure?()\n                    pendingAlert = .message(title: errorTitle", """                    let steps: [Int32:String] = [1:"Adresse",2:"Jumelage",3:"Tunnel",9:"Serveur de développement",10:"Service de localisation",11:"Application du point",12:"Retour GPS"]
+                    let reason = (steps[code] ?? "Commande") + " · code " + String(code)
+                    UserDefaults.standard.set(reason,forKey:"ghstx.lastMobileError")
+                    onFailure?()
+                    pendingAlert = .message(title: errorTitle""")])

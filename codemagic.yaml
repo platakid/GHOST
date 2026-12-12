@@ -1,6 +1,6 @@
 workflows:
   ghstx-ios:
-    name: GHSTX 0.4 - iPhone (LLVM fix)
+    name: GHSTX 0.5 - Cellular beta
     instance_type: mac_mini_m2
     max_build_duration: 35
     environment:
@@ -15,7 +15,7 @@ workflows:
           import plistlib
           p=plistlib.load(open("Info.plist","rb"))
           assert p["UIApplicationSceneManifest"]["UISceneConfigurations"]["UIWindowSceneSessionRoleApplication"][0]["UISceneDelegateClassName"]=="GHSTXSceneDelegate"
-          assert p["CFBundleVersion"]=="4"
+          assert p["CFBundleVersion"]=="5"
           PY
           APP=Simulator/GHSTX.app
           mkdir -p "$APP"
@@ -159,6 +159,7 @@ workflows:
               Path("Engine/libem_proxy.a").write_bytes(z.read(bins[0]))
           PY
           mv Engine/libem_proxy.a ./libem_proxy.a
+          xcrun swiftc -frontend -parse -D GHSTX_DEVICE -D GHSTX_CELL Ghost.swift MobileStart.swift
           python3 prepare_ghstx.py Engine
           xcrun lipo -verify_arch arm64 libem_proxy.a
           # Apple nm cannot decode the LLVM 22 bitcode in some Rust archive members.
@@ -172,7 +173,7 @@ workflows:
           print('EMProxy archive preflight passed. Native link required next.')
           PY
           xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios17.4 -D GHSTX_DEVICE -typecheck Ghost.swift
-          zip -qr GHSTX-sources.zip Engine Ghost.swift Icon.swift Info.plist prepare_ghstx.py LICENSE NOTICE.md codemagic.yaml GHSTX.conf
+          zip -qr GHSTX-sources.zip Engine Ghost.swift MobileStart.swift Icon.swift Info.plist prepare_ghstx.py LICENSE NOTICE.md codemagic.yaml GHSTX.conf
       - name: Build GHSTX with the native engine on iPhone
         script: |
           set -euo pipefail
@@ -180,7 +181,7 @@ workflows:
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath "$PWD/NativeBuild" ONLY_ACTIVE_ARCH=NO ARCHS=arm64 \
             CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" \
-            IPHONEOS_DEPLOYMENT_TARGET=17.4 MARKETING_VERSION=0.4.0 CURRENT_PROJECT_VERSION=4 \
+            IPHONEOS_DEPLOYMENT_TARGET=17.4 MARKETING_VERSION=0.5.0 CURRENT_PROJECT_VERSION=5 \
             SWIFT_OBJC_BRIDGING_HEADER="$PWD/Engine/GHSTXLoopback.h" \
             OTHER_LDFLAGS='$(inherited) -Wl,-u,_start_emotional_damage "$(PROJECT_DIR)/../libem_proxy.a" -framework Security -framework SystemConfiguration' \
             build | tee QA/build.log
@@ -204,11 +205,11 @@ workflows:
           PY
           xcrun lipo -verify_arch arm64 "$APP/TLocation"
           xcrun dwarfdump --uuid "$APP/TLocation" > QA/build-uuid.txt
-          zip -qr GHSTX-0.4-unsigned.ipa Payload
-          unzip -t GHSTX-0.4-unsigned.ipa
-          shasum -a 256 GHSTX-0.4-unsigned.ipa > GHSTX.sha256
+          zip -qr GHSTX-0.5-unsigned.ipa Payload
+          unzip -t GHSTX-0.5-unsigned.ipa
+          shasum -a 256 GHSTX-0.5-unsigned.ipa > GHSTX.sha256
     artifacts:
-      - GHSTX-0.4-unsigned.ipa
+      - GHSTX-0.5-unsigned.ipa
       - GHSTX.sha256
       - GHSTX-sources.zip
       - QA/*
