@@ -132,3 +132,75 @@ edit(src/'Views/MapSelectionView.swift',[("                    onFailure?()\n   
                     UserDefaults.standard.set(reason,forKey:"ghstx.lastMobileError")
                     onFailure?()
                     pendingAlert = .message(title: errorTitle""")])
+
+# 0.5.1: serialize mount attempts, distinguish an unreachable service from an absent image.
+def only(name):
+    f, = src.rglob(name)
+    return f
+edit(src/'App/TLocationApp.swift',[('            MountingProgress.shared.pubMount()', '''            await MainActor.run {
+                if TunnelManager.shared.isConnected { MountingProgress.shared.pubMount() }
+            }''')])
+rootView=src/'Views/RootView.swift'
+edit(rootView,[('            startTunnelInBackground(showErrorUI: false)\n            MountingProgress.shared.checkforMounted()', '            startTunnelInBackground(showErrorUI: false)'),
+('''            if mounting.mountingThread == nil, !mounting.coolisMounted {
+                MountingProgress.shared.checkforMounted()
+            }''','            // DDI readiness is evaluated after tunnel startup and file download.'),
+('        startTunnelAfterPendingLocationCommands()\n        MountingProgress.shared.checkforMounted()', '        startTunnelAfterPendingLocationCommands()')])
+edit(only('TunnelManager.swift'),[('            isConnected = false\n            handleStartFailure', '''            isConnected = false
+            NotificationCenter.default.post(name: .ghstxDeviceFailure, object: "Tunnel : " + error.localizedDescription)
+            handleStartFailure''')])
+mount=only('MountingProgress.swift')
+original=mount.read_text()
+old=original[original.index('    func pubMount()'):original.index('            LogManager.shared.addInfoLog("DDI mount started")')]
+edit(mount,[(old,'''    func pubMount() {
+        DispatchQueue.main.async { self.mount() }
+    }
+
+    private func mount() {
+        guard TunnelManager.shared.isConnected, mountingThread == nil, !coolisMounted else { return }
+        guard ["Image.dmg", "Image.dmg.trustcache", "BuildManifest.plist"].allSatisfy({ name in
+            FileManager.default.fileExists(atPath: URL.documentsDirectory.appendingPathComponent("DDI/"+name).path)
+        }) else { return }
+        let thread = Thread { [weak self] in
+            guard let self else { return }
+            switch checkMountStatus() {
+            case .mounted:
+                DispatchQueue.main.async {
+                    self.coolisMounted = true
+                    self.mountingThread = nil
+                }
+                return
+            case .unreachable:
+                DispatchQueue.main.async {
+                    self.mountingThread = nil
+                    markTunnelDisconnected()
+                    let msg = "Service de montage inaccessible. Vérifie le tunnel dans Connexion GPS."
+                    LogManager.shared.addErrorLog(msg)
+                    NotificationCenter.default.post(name: .ghstxDeviceFailure, object: msg)
+                }
+                return
+            case .notMounted:
+                break
+            }
+'''),('''                    showAlert(title: String(localized: "DDI Mount Failed"), message: mountError, showOk: true, showTryAgain: true) { shouldTryAgain in
+                        if shouldTryAgain {
+                            self.mount()
+                        }
+                    }''','''                    markTunnelDisconnected()
+                    let msg = "DDI : " + mountError
+                    NotificationCenter.default.post(name: .ghstxDeviceFailure, object: msg)
+                    LogManager.shared.addErrorLog(msg)'''),
+('                    self.checkforMounted()','                    // Mount succeeded. Avoid a competing second connection.')])
+edit(rootView,[('    @State private var showEngineSetup = false','''    @State private var showEngineSetup = false
+    @State private var connectionIssue: String?'''),('        .onChange(of: isReady) { _, ready in','''        .onReceive(NotificationCenter.default.publisher(for: .ghstxDeviceFailure)) { note in
+            connectionIssue = note.object as? String
+        }
+        .onChange(of: isReady) { _, ready in
+            if ready { connectionIssue = nil }'''),('                if !tunnel.isConnected {','''                if let connectionIssue {
+                    Text(connectionIssue).font(.footnote).foregroundStyle(.orange).lineLimit(4)
+                }
+                if !tunnel.isConnected {'''),('    private func retryConnection() {','    private func retryConnection() {\n        connectionIssue = nil')])
+
+# Automatic pairing only on an associated Wi-Fi path. Mobile starts are explicit.
+edit(rootView,[('            startTunnelInBackground(showErrorUI: false)','            ghstxStartOnWiFi()')])
+edit(src/'App/TLocationApp.swift',[('                startTunnelInBackground(showErrorUI: false)','                ghstxStartOnWiFi()')])

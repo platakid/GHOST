@@ -1,9 +1,14 @@
-# GHSTX 0.5 — iPhone
+# GHSTX 0.5.2 — iPhone
 
-Dépose les fichiers extraits à la racine du dépôt puis lance ghstx-ios dans Codemagic. Le fichier à signer est GHSTX-0.5-unsigned.ipa. La version iPhone utilise iOS 17.4 au minimum. Le simulateur teste l'interface seule. Le moteur natif s'ajoute pendant la compilation iPhone.
+Dépose les fichiers extraits à la racine du dépôt puis lance ghstx-ios dans Codemagic. Le fichier à signer est GHSTX-0.5.2-unsigned.ipa. La version iPhone utilise iOS 17.4 au minimum. Le simulateur teste l'interface seule. Le moteur natif s'ajoute pendant la compilation iPhone.
 
 ## Données mobiles expérimentales
-Après le jumelage, laisse les composants de développement se télécharger sur données mobiles. Désactive le Wi-Fi dans Réglages et active WireGuard. Maintiens un point sur la carte, ouvre le menu puis Données mobiles et essaie Appliquer sur réseau mobile. Si la connexion échoue, vérifie dans Plans avant toute nouvelle tentative. Le second mode interrompt les appels et les données. Suis les indications pour activer puis désactiver le mode avion en laissant le Wi-Fi coupé. Si le tunnel tombe ou si iOS exige Internet pour le montage, le démarrage peut échouer. Le contrôle final redemande le même point sur la session existante. Vérifie la position dans Plans. Garde GHSTX ouvert. Utilise GPS réel avant de désactiver le tunnel. En cas de problème, redémarre et vérifie le retour à la position réelle.
+Après le jumelage, connecte WireGuard et laisse les composants de développement se télécharger. Maintiens un point, puis choisis Données mobiles dans le menu.
+* Essai direct conserve les données mobiles et tente une seule connexion pour le point. Le DDI doit déjà être monté. La connexion de jumelage reste nécessaire.
+* Pause des données garde le mode avion désactivé. Coupe les données cellulaires dans le centre de contrôle, reviens dans GHSTX et confirme. Dès que le point est accepté, réactive les données. Le contrôle attend trois secondes de disponibilité du réseau mobile avant de redemander le point.
+* Préparer le DDI et appliquer conserve le parcours classique.
+* Le mode avion interrompt les appels et les données.
+Ces modes sont expérimentaux. En cas d’échec, rétablis tes données et vérifie la position dans Plans. Le code 3 désigne un échec du tunnel et ne démontre pas à lui seul la cause. Pour revenir au GPS réel, utilise GPS réel avant de couper le tunnel, puis vérifie la position dans Plans. Si nécessaire, redémarre et vérifie à nouveau. La pause des données s’inspire d’un essai de renouvellement d’apps dans SideStore, https://github.com/SideStore/SideStore/issues/1505 . Aucune validation GPS sur iOS 27.2.1.
 Méthode inspirée de la documentation publique de https://github.com/raph559/WaypointApp . Son essai sur iOS 26 avec LocalDevVPN ne valide pas cette implémentation WireGuard sur iOS 27. Le mode mobile est absent du simulateur.
 
 ## Connexion

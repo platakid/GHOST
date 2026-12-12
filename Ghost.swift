@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// GHSTX 0.5.0, modified 2026-12-11. See NOTICE.md.
+// GHSTX 0.5.2, modified 2026-12-11. See NOTICE.md.
 import UIKit
 import MapKit
 import CoreLocation
@@ -935,7 +935,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
             }
         }
         drawer.group("À propos")
-        drawer.row("info.circle","GHSTX 0.5","TLocation 1.6.0 · AGPL-3.0"){[weak self] in self?.alert("Moteur TLocation par truongkma, dérivé de StikDebug. Licence AGPL-3.0 incluse. La position renvoyée par iOS peut être simulée.")}
+        drawer.row("info.circle","GHSTX 0.5.2","TLocation 1.6.0 · AGPL-3.0"){[weak self] in self?.alert("Moteur TLocation par truongkma, dérivé de StikDebug. Licence AGPL-3.0 incluse. La position renvoyée par iOS peut être simulée.")}
         present(drawer,animated:true)
     }
 
