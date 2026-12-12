@@ -1,0 +1,33 @@
+workflows:
+  ghost-ios:
+    name: GHOST iPhone • unsigned build
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    environment:
+      xcode: latest
+    scripts:
+      - name: Validate app metadata and source
+        script: |
+          set -euo pipefail
+          plutil -lint Info.plist
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -sdk "$SDK" -target arm64-apple-ios16.0 -typecheck Ghost.swift
+      - name: Compile native iPhone app
+        script: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          APP=Payload/GHOST.app
+          mkdir -p "$APP"
+          cp Info.plist "$APP/"
+          xcrun --sdk macosx swift Icon.swift "$APP"
+          xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -sdk "$SDK" -target arm64-apple-ios16.0 -O -framework UIKit -framework MapKit -framework UniformTypeIdentifiers -Xlinker -no_adhoc_codesign Ghost.swift -o "$APP/GHOST"
+          test -x "$APP/GHOST"
+          xcrun lipo -verify_arch arm64 "$APP/GHOST"
+          xcrun otool -L "$APP/GHOST"
+          zip -qr GHOST-unsigned.ipa Payload
+          unzip -t GHOST-unsigned.ipa
+          shasum -a 256 GHOST-unsigned.ipa > GHOST.sha256
+    artifacts:
+      - GHOST-unsigned.ipa
+      - GHOST.sha256
+
