@@ -90,15 +90,11 @@ text=text.replace('SWIFT_VERSION = 5.0;', 'SWIFT_VERSION = 5.0;\n\t\t\t\tOTHER_S
 project.write_text(text)
 
 
-# WireGuard's peer listens only on localhost. Its public profile is not a general VPN.
-(root/'GHSTXLoopback.h').write_text('int start_emotional_damage(const char *bind_addr);\n')
-edit(src/'App/TLocationApp.swift',[('        AppBootstrapper.configure()', '''        let localStatus = "127.0.0.1:51820".withCString { start_emotional_damage($0) }
-        UserDefaults.standard.set(Int(localStatus), forKey:"ghstx.loopbackCode")
-        AppBootstrapper.configure()''')])
+# Direct local routing is provided by Clash Mi, not an embedded proxy.
 p=src/'Views/RootView.swift'
-s=p.read_text().replace("https://apps.apple.com/us/app/localdevvpn/id6755608044","https://apps.apple.com/ca/app/wireguard/id1441195209")
+s=p.read_text().replace("https://apps.apple.com/us/app/localdevvpn/id6755608044","https://apps.apple.com/app/clash-mi/id6744321968")
 s=s.replace('        URL(string: "stosvpn://")!,\n','')
-s=s.replace('Open LocalDevVPN and connect the VPN, and make sure Wi-Fi is joined to a network.', 'Active le tunnel GHSTX dans WireGuard, puis réessaie ou utilise Données mobiles dans le menu GHSTX.').replace('Open LocalDevVPN", systemImage:', 'WireGuard sur l’App Store", systemImage:')
+s=s.replace('Open LocalDevVPN and connect the VPN, and make sure Wi-Fi is joined to a network.', 'Active le profil GHSTX dans Clash Mi. Pour les données mobiles, utilise le menu GHSTX.').replace('Open LocalDevVPN", systemImage:', 'Installer Clash Mi", systemImage:')
 p.write_text(s)
 # Keep the display name consistent in localized InfoPlist entries.
 import json
@@ -115,22 +111,41 @@ bridge=src/'Device/IdeviceFFIBridge.swift'
 with bridge.open('a',encoding='utf8') as f:
     f.write("""
 
-// Called only on LocationSimulationCommandQueue, never opens a replacement tunnel.
-func ghstxCheckOpenSession(_ lat: Double, _ lon: Double) -> Bool {
+// Mobile maintenance must never create a new tunnel after the radio transition.
+// The existing MapSelectionView resend loop owns the serial queue.
+func ghstxResendOpenSession(_ lat: Double, _ lon: Double) -> Int32 {
     dispatchPrecondition(condition: .onQueue(LocationSimulationCommandQueue.shared))
-    guard let handle = LocationSimulationState.locationSimulation else { return false }
+    guard let handle = LocationSimulationState.locationSimulation else { return 10 }
     if let error = location_simulation_set(handle, lat, lon) {
         idevice_error_free(error)
-        return false
+        LocationSimulationState.cleanup()
+        return 11
     }
-    return true
+    return 0
 }
 """)
-
+edit(src/'Views/MapSelectionView.swift',[
+('            guard let simulatedCoordinate else { return }', '''            guard let simulatedCoordinate else { return }
+            guard !GHSTXMobileMaintenance.state.held else { return }'''),
+('                let code = locationUpdateCode(for: sendCoordinate)', '''                let mobile = GHSTXMobileMaintenance.state
+                guard !mobile.held else { return }
+                let code = mobile.enabled
+                    ? ghstxResendOpenSession(sendCoordinate.latitude, sendCoordinate.longitude)
+                    : locationUpdateCode(for: sendCoordinate)
+                if mobile.enabled {
+                    DispatchQueue.main.async {
+                        NotificationCenter.default.post(name: .ghstxMobileResend, object: code)
+                    }
+                }'''),
+('            currentLocationProvider.refreshTracking()\n            onCleared?()', '''            currentLocationProvider.refreshTracking()
+            GHSTXMobileMaintenance.set(enabled: false, held: false)
+            onCleared?()''')])
 edit(src/'Views/MapSelectionView.swift',[("                    onFailure?()\n                    pendingAlert = .message(title: errorTitle", """                    let steps: [Int32:String] = [1:"Adresse",2:"Jumelage",3:"Tunnel",9:"Serveur de développement",10:"Service de localisation",11:"Application du point",12:"Retour GPS"]
                     let reason = (steps[code] ?? "Commande") + " · code " + String(code)
                     UserDefaults.standard.set(reason,forKey:"ghstx.lastMobileError")
+                    let guidedMobile = GHSTXMobileMaintenance.state.held
                     onFailure?()
+                    if guidedMobile { return }
                     pendingAlert = .message(title: errorTitle""")])
 
 # 0.5.1: serialize mount attempts, distinguish an unreachable service from an absent image.
@@ -202,5 +217,12 @@ edit(rootView,[('    @State private var showEngineSetup = false','''    @State p
                 if !tunnel.isConnected {'''),('    private func retryConnection() {','    private func retryConnection() {\n        connectionIssue = nil')])
 
 # Automatic pairing only on an associated Wi-Fi path. Mobile starts are explicit.
-edit(rootView,[('            startTunnelInBackground(showErrorUI: false)','            ghstxStartOnWiFi()')])
+edit(rootView,[('            startTunnelInBackground(showErrorUI: false)','            ghstxStartOnWiFi()'), ('                startTunnelAfterPendingLocationCommands()\n                AlertPresenter.dismissPresentedAlert()', '                ghstxStartOnWiFi()\n                AlertPresenter.dismissPresentedAlert()')])
 edit(src/'App/TLocationApp.swift',[('                startTunnelInBackground(showErrorUI: false)','                ghstxStartOnWiFi()')])
+
+# The two connection modes use the same local profile.
+p=only('TunnelManager.swift')
+s=p.read_text().replace('LocalDevVPN', 'Clash Mi')
+s=s.replace('Confirm Wi-Fi and Clash Mi are both connected.', 'Confirm the GHSTX profile in Clash Mi; use the mobile guide if Wi-Fi is off.')
+s=s.replace('Confirm Wi-Fi and Clash Mi are connected.', 'Confirm the GHSTX profile in Clash Mi; use the mobile guide if Wi-Fi is off.')
+p.write_text(s)

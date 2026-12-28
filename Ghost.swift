@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// GHSTX 0.5.2, modified 2026-12-11. See NOTICE.md.
+// GHSTX 0.5.3, modified 2026-12-11. See NOTICE.md.
 import UIKit
 import MapKit
 import CoreLocation
@@ -209,7 +209,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         pause()
         if let p = p, !usable(p) {alert("Position invalide.");return}
         if !engineReady && !openSession && p != nil {
-            let a = UIAlertController(title:"Connecter cet iPhone",message:"La simulation nécessite un jumelage, le mode développeur, le tunnel GHSTX dans WireGuard. Ne partage jamais ton fichier de jumelage.",preferredStyle:.alert)
+            let a = UIAlertController(title:"Connecter cet iPhone",message:"La simulation nécessite un jumelage, le mode développeur, le profil local GHSTX dans Clash Mi. Ne partage jamais ton fichier de jumelage.",preferredStyle:.alert)
             a.addAction(UIAlertAction(title:"Annuler",style:.cancel))
             #if GHSTX_CELL
             a.addAction(UIAlertAction(title:"4G / 5G / LTE",style:.default){ [weak self] _ in
@@ -887,13 +887,15 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         pause()
         let drawer = GHSTXDrawer()
         drawer.group("Cet iPhone")
-        let code = defaults.integer(forKey:"ghstx.loopbackCode")
         #if GHSTX_CELL
-        drawer.row("cellularbars","Données mobiles","4G / 5G / LTE · démarrage expérimental"){[weak self] in self?.mobileStart()}
-        #endif
-        drawer.row("network","WireGuard",code == 0 ? "Activer le tunnel GHSTX dans WireGuard":"Port local indisponible · code "+String(code)){ [weak self] in
-            self?.alert("Dans WireGuard, importe GHSTX.conf, active le tunnel puis choisis Wi-Fi ou Données mobiles. Reviens dans Connexion GPS. Si le port local est occupé, ferme les autres apps utilisant le même profil et relance GHSTX. Le statut du moteur confirme la connexion, pas la position.")
+        drawer.row("cellularbars","Données mobiles","4G / 5G / LTE · démarrage guidé"){[weak self] in self?.mobileStart()}
+        drawer.row("network","Clash Mi","Configurer le profil VPN local"){ [weak self] in
+            guard let self = self else { return }
+            let panel = UIHostingController(rootView: ClashSetup())
+            panel.sheetPresentationController?.prefersGrabberVisible = true
+            self.present(panel, animated: true)
         }
+        #endif
         drawer.row("antenna.radiowaves.left.and.right","Connexion GPS",(engineReady || openSession) ? "Moteur prêt · réglages" : "Configurer le jumelage"){[weak self] in self?.setup()}
         drawer.row("location.fill","Ma position","Recentrer avec la mesure iOS"){[weak self] in self?.verifyLocation(recenter:true)}
         drawer.row("scope","Vérifier la position","Comparer au dernier point appliqué"){[weak self] in self?.verifyLocation()}
@@ -935,7 +937,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
             }
         }
         drawer.group("À propos")
-        drawer.row("info.circle","GHSTX 0.5.2","TLocation 1.6.0 · AGPL-3.0"){[weak self] in self?.alert("Moteur TLocation par truongkma, dérivé de StikDebug. Licence AGPL-3.0 incluse. La position renvoyée par iOS peut être simulée.")}
+        drawer.row("info.circle","GHSTX 0.5.3","TLocation 1.6.0 · AGPL-3.0"){[weak self] in self?.alert("Moteur TLocation par truongkma, dérivé de StikDebug. Licence AGPL-3.0 incluse. La position renvoyée par iOS peut être simulée.")}
         present(drawer,animated:true)
     }
 

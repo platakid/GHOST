@@ -5,12 +5,27 @@ import Network
 import CoreLocation
 import Combine
 
+// SPDX-License-Identifier: AGPL-3.0-only
 extension Notification.Name {
     static let ghstxDeviceFailure = Notification.Name("ca.ghstx.deviceFailure")
+    static let ghstxMobileResend = Notification.Name("ca.ghstx.mobileResend")
 }
 
-// SPDX-License-Identifier: AGPL-3.0-only
-// A constrained monitor reports an available cellular route, not the radio generation.
+// Shared with the existing serial resend loop. No FFI handles cross queues.
+enum GHSTXMobileMaintenance {
+    private static let lock = NSLock()
+    private static var enabled = false
+    private static var held = false
+    static func set(enabled newEnabled: Bool, held newHeld: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        enabled = newEnabled; held = newHeld
+    }
+    static var state: (enabled: Bool, held: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        return (enabled, held)
+    }
+}
+
 private final class RadioPaths: ObservableObject {
     @Published var mobile: Bool?
     @Published var wifi: Bool?
@@ -25,6 +40,35 @@ private final class RadioPaths: ObservableObject {
     deinit { cell.cancel(); wlan.cancel() }
 }
 
+enum GHSTXClashProfile {
+    static let store = URL(string: "https://apps.apple.com/app/clash-mi/id6744321968")!
+    static var file: URL? { Bundle.main.url(forResource: "GHSTX-clash", withExtension: "yaml") }
+}
+
+struct ClashSetup: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    Text("VPN local").font(.largeTitle.bold())
+                    Text("À faire une seule fois. GHSTX utilise ce profil local pour joindre le service de développement de ton iPhone, pas pour modifier ton adresse IP publique.")
+                    Button("Installer Clash Mi") { openURL(GHSTXClashProfile.store) }
+                    if let file = GHSTXClashProfile.file {
+                        ShareLink(item: file) { Label("Partager / enregistrer le profil", systemImage: "square.and.arrow.up") }
+                    } else {
+                        Text("Profil manquant. Réinstalle une version complète de GHSTX.").foregroundStyle(.orange)
+                    }
+                    Text("Enregistre le fichier GHSTX-clash.yaml dans Fichiers. Dans Clash Mi, ouvre My Profiles, touche +, importe ce fichier et sélectionne-le. Active ensuite le VPN et accepte la demande iOS.")
+                    Text("Garde ce VPN actif. Désactive les autres VPN, dont l’ancien profil WireGuard. Aucun mot de passe Apple n’est nécessaire pour le profil.").foregroundStyle(.secondary)
+                }.padding(25)
+            }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Fermer") { dismiss() } } }
+        }.preferredColorScheme(.dark).tint(.mint).buttonStyle(.borderedProminent)
+    }
+}
+
 struct MobileStart: View {
     let point: Point
     let accepted: () -> Void
@@ -32,180 +76,207 @@ struct MobileStart: View {
     @ObservedObject private var tunnel = TunnelManager.shared
     @ObservedObject private var ddi = MountingProgress.shared
     @Environment(\.dismiss) private var dismiss
-    private enum Phase { case ready, offline, connecting, applying, restore, checking, done, failed }
-    @State private var phase = Phase.ready
-    @State private var offline = false
-    @State private var dataPause = false
-    @State private var directOnly = false
+    private enum Phase { case ready, waitPause, connect, apply, restore, verify, done, failed }
+    @State private var phase: Phase = .ready
+    @State private var showSetup = false
     @State private var stableSince: Date?
-    @State private var message = ""
     @State private var deadline = Date.distantFuture
+    @State private var message = ""
     @State private var token = UUID()
-    @State private var sent = false
+    @State private var pending = false
+    @State private var pointAccepted = false
+    @State private var previouslyEnabled = false
+    @State private var ownsMaintenance = false
+    @State private var timedOut = false
     private let clock = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
     private var mobileOnly: Bool { path.mobile == true && path.wifi == false }
-    private var disconnected: Bool { path.mobile == false && path.wifi == false }
-    private var busy: Bool { phase == .connecting || phase == .applying || phase == .checking }
+    private var paused: Bool { path.mobile == false && path.wifi == false }
+    private var working: Bool { phase == .connect || phase == .apply || phase == .verify }
+    private var pairingReady: Bool { FileManager.default.fileExists(atPath: PairingFileStore.url.path) }
     private var filesReady: Bool {
-        ["BuildManifest.plist","Image.dmg","Image.dmg.trustcache"].allSatisfy {
+        ["BuildManifest.plist", "Image.dmg", "Image.dmg.trustcache"].allSatisfy {
             FileManager.default.fileExists(atPath: URL.documentsDirectory.appendingPathComponent("DDI/"+$0).path)
+        }
+    }
+    private var title: String {
+        switch phase {
+        case .ready: return "Données mobiles"
+        case .waitPause: return "Coupe les données"
+        case .connect: return "Connexion locale"
+        case .apply: return "Application du point"
+        case .restore: return "Réactive les données"
+        case .verify: return "Vérification"
+        case .done: return "Session confirmée"
+        case .failed: return "Connexion à vérifier"
         }
     }
     private var instruction: String {
         switch phase {
-        case .ready: return "Coupe le Wi-Fi dans Réglages. Active les données mobiles et le tunnel GHSTX dans WireGuard. Appliquer ce point peut changer la position reçue par les autres apps."
-        case .offline:
-            if dataPause { return "Dans le centre de contrôle, coupe seulement les données cellulaires. Garde le mode avion désactivé, le Wi-Fi coupé et WireGuard actif. Reviens ici pour appliquer le point." }
-            return "Active le mode avion en gardant le Wi-Fi coupé. Les appels et Internet seront interrompus. Reviens ici puis confirme. Si WireGuard se coupe, rétablis le réseau et réessaie."
-        case .connecting: return "Connexion à cet iPhone et préparation des composants de développement…"
-        case .applying: return "Envoi du point au service de localisation…"
-        case .restore:
-            if dataPause { return "Point accepté. Réactive maintenant les données cellulaires. Laisse le Wi-Fi coupé et reviens ici pour vérifier la session." }
-            return "Point accepté. Désactive le mode avion si nécessaire, garde le Wi-Fi coupé et attends le retour des données mobiles. Laisse WireGuard actif."
-        case .checking: return "Vérification de la session ouverte sur le réseau mobile…"
-        case .done: return "Le moteur a accepté le point avec les données mobiles actives. Vérifie la position dans Plans. Utilise GPS réel avant de couper le tunnel."
-        case .failed: return message + " Rétablis les données cellulaires et désactive le mode avion si nécessaire. Vérifie dans Plans et utilise GPS réel si la position a changé."
+        case .ready: return "Active le profil GHSTX dans Clash Mi, coupe le Wi-Fi dans Réglages et garde les données cellulaires actives. Choisis Démarrer."
+        case .waitPause: return "Dans le centre de contrôle, coupe uniquement les données cellulaires. Garde le mode avion désactivé et Clash Mi connecté. Reviens ici : GHSTX continue automatiquement."
+        case .connect: return "Connexion à ton iPhone et préparation du service de développement. Garde les données coupées et le VPN actif."
+        case .apply: return timedOut ? "La commande est lente. Rétablis les données si nécessaire, mais attends son résultat avant de réessayer." : "Envoi du point au service de localisation. Patiente sans modifier le réseau."
+        case .restore: return "Le service a accepté le point. Réactive les données cellulaires, laisse le Wi-Fi coupé, puis reviens ici."
+        case .verify: return "GHSTX attend une réponse de la session déjà ouverte, sans créer un nouveau tunnel."
+        case .done: return "Le service a répondu après le retour du réseau mobile. Vérifie la position dans Plans. Utilise GPS réel avant de couper le VPN."
+        case .failed: return message + " Rétablis les données cellulaires avant de réessayer. Si le point a changé, utilise GPS réel et vérifie dans Plans."
         }
     }
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading,spacing: 21) {
+            VStack(alignment: .leading, spacing: 20) {
                 HStack {
                     Image(systemName: "antenna.radiowaves.left.and.right").font(.title)
-                    Text("GHSTX   /   0.5.2").font(.caption.bold()).tracking(2)
+                    Text("GHSTX").font(.caption.bold()).tracking(2)
                     Spacer()
-                    Button("Fermer") { dismiss() }.disabled(busy)
-                }.foregroundStyle(Color.mint)
-                Text("Données mobiles").font(.largeTitle.bold())
-                Text(String(format:"%.6f, %.6f",point.latitude,point.longitude)).font(.body.monospacedDigit())
+                    Button("Fermer") { dismiss() }.disabled(pending || phase == .connect || phase == .restore || phase == .verify)
+                }.foregroundStyle(.mint)
+                Text(title).font(.largeTitle.bold())
+                Text(String(format: "%.6f, %.6f", point.latitude, point.longitude)).font(.body.monospacedDigit())
                 HStack {
-                    Label(path.mobile == nil ? "Détection" : path.mobile == true ? "4G / 5G / LTE" : "Sans données",systemImage:"cellularbars")
+                    Label(path.mobile == nil ? "Détection" : path.mobile == true ? "Mobile disponible" : "Mobile indisponible", systemImage: "cellularbars")
                     Spacer()
-                    Label(path.wifi == false ? "Wi-Fi coupé" : path.wifi == true ? "Wi-Fi actif" : "Wi-Fi ?",systemImage:"wifi")
-                }.font(.subheadline).padding().background(.white.opacity(0.08),in:RoundedRectangle(cornerRadius:18))
-                Text(instruction).font(.body).lineSpacing(4).fixedSize(horizontal:false,vertical:true)
-                if busy {
-                    HStack {
-                        ProgressView()
-                        Text(deadline,style:.timer).monospacedDigit()
+                    Label(path.wifi == false ? "Sans Wi-Fi" : path.wifi == true ? "Wi-Fi disponible" : "Wi-Fi ?", systemImage: "wifi")
+                }.font(.subheadline).padding().background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 18))
+                Text(instruction).lineSpacing(4).fixedSize(horizontal: false, vertical: true)
+                if working { ProgressView().tint(.mint) }
+                switch phase {
+                case .ready:
+                    Button("Démarrer") { begin() }.disabled(!mobileOnly)
+                    Button("Configurer Clash Mi") { showSetup = true }.buttonStyle(.bordered)
+                    if !pairingReady { Text("Jumelage manquant : importe le fichier dans Connexion GPS.").foregroundStyle(.orange) }
+                    else if !filesReady && !ddi.coolisMounted && !LocationSimulationSession.isOpen {
+                        Text("Les fichiers de développement doivent finir de se télécharger avec Internet avant le démarrage.").foregroundStyle(.orange)
                     }
-                }
-                if phase == .ready {
-                    Button("Essai direct · sans coupure") { begin(false, direct:true) }.disabled(!mobileOnly)
-                    Text("Si le DDI est déjà actif sur cet iPhone, cet essai demande le point sans rouvrir une connexion pour contrôler le montage. Le jumelage iOS reste nécessaire.").font(.footnote).foregroundStyle(.secondary)
-                    Button("Pause des données · sans mode avion") {
-                        if prepared(direct:true) { dataPause = true; phase = .offline }
-                    }.disabled(!mobileOnly)
-                    Button("Préparer le DDI et appliquer") { begin(false) }.buttonStyle(.bordered).disabled(!mobileOnly)
-                    Button("Essayer avec le mode avion") {
-                        if prepared() { phase = .offline }
-                    }.buttonStyle(.bordered).disabled(!mobileOnly)
-                } else if phase == .offline {
-                    Button(dataPause ? "Données coupées · appliquer" : "Mode avion activé · appliquer") { begin(true, direct:dataPause) }.disabled(!disconnected)
-                } else if phase == .done || phase == .failed {
+                case .waitPause:
+                    Button("Annuler") { release(); phase = .ready }.buttonStyle(.bordered)
+                case .failed:
+                    Button("Réessayer") { reset() }.disabled(pending)
+                    Button("Configurer Clash Mi") { showSetup = true }.buttonStyle(.bordered)
+                case .done:
                     Button("Retour à la carte") { dismiss() }
+                default: EmptyView()
                 }
-                Text("La pause interrompt Internet. Le premier démarrage peut télécharger des fichiers via ton forfait. La disponibilité dépend d’iOS et du tunnel. Fermer ce panneau ne rétablit pas le GPS réel.")
+                Text("La pause coupe Internet, pas les appels. Les indicateurs mesurent les routes détectées, pas l’état exact des radios. Utilise uniquement ton propre iPhone de test. Une session peut s’arrêter si iOS suspend l’app ou si le VPN est coupé.")
                     .font(.footnote).foregroundStyle(.secondary)
             }.padding(25)
         }
         .buttonStyle(.borderedProminent).controlSize(.large).tint(.mint)
-        .preferredColorScheme(.dark).interactiveDismissDisabled(busy)
-        .onReceive(NotificationCenter.default.publisher(for: .ghstxDeviceFailure)) { note in
-            if phase == .connecting, let reason = note.object as? String { fail(reason) }
-        }
+        .preferredColorScheme(.dark)
+        .interactiveDismissDisabled(pending || phase == .connect || phase == .restore || phase == .verify)
+        .sheet(isPresented: $showSetup) { ClashSetup() }
         .onReceive(clock) { _ in tick() }
+        .onReceive(NotificationCenter.default.publisher(for: .ghstxDeviceFailure)) { note in
+            if phase == .connect { fail((note.object as? String) ?? "Tunnel indisponible.") }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .ghstxMobileResend)) { note in
+            guard phase == .verify, mobileOnly, let code = note.object as? Int32 else { return }
+            if code == 0 && LocationSimulationSession.isOpen { phase = .done }
+            else { fail("La session a été perdue pendant le retour des données. Reconnecte Clash Mi et refais la pause.") }
+        }
+        .onDisappear { release() }
     }
-    private func fail(_ reason:String) {
-        token = UUID()
+    private func begin() {
+        guard mobileOnly, !pending else { return }
+        guard pairingReady else { fail("Importe le jumelage dans Connexion GPS et active le mode développeur."); return }
+        guard DeviceConnectionContext.targetIPAddress == DeviceConnectionContext.defaultTargetIPAddress else {
+            fail("Dans les réglages de Connexion GPS, remets l’adresse de l’iPhone à sa valeur par défaut (10.7.0.1)."); return
+        }
+        guard filesReady || ddi.coolisMounted || LocationSimulationSession.isOpen else {
+            fail("Attends la fin du téléchargement des fichiers de développement avec Internet."); return
+        }
+        previouslyEnabled = GHSTXMobileMaintenance.state.enabled
+        ownsMaintenance = true
+        GHSTXMobileMaintenance.set(enabled: true, held: true)
+        phase = .waitPause
+        stableSince = nil
+    }
+    private func reset() {
+        guard !pending else { return }
+        release()
+        token = UUID(); stableSince = nil; timedOut = false; pointAccepted = false
+        phase = .ready
+    }
+    private func release() {
+        guard ownsMaintenance else { return }
+        GHSTXMobileMaintenance.set(enabled: pointAccepted || previouslyEnabled, held: false)
+        ownsMaintenance = false
+    }
+    private func fail(_ reason: String) {
         message = reason
+        release()
         phase = .failed
     }
-    private func prepared(direct:Bool = false) -> Bool {
-        guard FileManager.default.fileExists(atPath:PairingFileStore.url.path) else {
-            fail("Importe ton jumelage dans Connexion GPS."); return false
-        }
-        guard direct || filesReady || ddi.coolisMounted || LocationSimulationSession.isOpen else {
-            fail("Les fichiers de développement ne sont pas encore prêts. Laisse GHSTX ouvert avec Internet puis réessaie."); return false
-        }
-        return true
-    }
-    private func begin(_ withoutRadio:Bool, direct:Bool = false) {
-        guard phase == .ready || phase == .offline else { return }
-        guard prepared(direct:direct), (withoutRadio ? disconnected : mobileOnly) else { return }
-        directOnly = direct
-        offline = withoutRadio
-        if direct { send(); return }
-        if LocationSimulationSession.isOpen || ddi.coolisMounted { send(); return }
-        phase = .connecting
-        deadline = Date().addingTimeInterval(45)
-        if !tunnel.isConnected { startTunnelAfterPendingLocationCommands(showErrorUI:false) }
-        else if ddi.mountingThread == nil { ddi.pubMount() }
+    private func stable(_ condition: Bool) -> Bool {
+        guard condition else { stableSince = nil; return false }
+        if let since = stableSince { return Date().timeIntervalSince(since) >= 2 }
+        stableSince = Date()
+        return false
     }
     private func tick() {
-
-        if busy && Date() > deadline {
-            fail(phase == .connecting ? "Connexion ou montage impossible. Vérifie le tunnel et les fichiers de développement." : "Délai dépassé. L’état du point reste inconnu.")
-            return
-        }
         guard UIApplication.shared.applicationState == .active else { return }
-        if phase == .connecting && (ddi.coolisMounted || LocationSimulationSession.isOpen) {
-            guard (offline ? disconnected : mobileOnly) else { fail("Le réseau a changé pendant la préparation."); return }
-            send()
-        } else if phase == .restore {
-            guard mobileOnly else { stableSince = nil; return }
-            if let since = stableSince {
-                if Date().timeIntervalSince(since) >= 3 { verify() }
-            } else { stableSince = Date() }
+        switch phase {
+        case .waitPause:
+            if stable(paused) {
+                stableSince = nil
+                if LocationSimulationSession.isOpen || ddi.coolisMounted { send(); return }
+                phase = .connect
+                deadline = Date().addingTimeInterval(90)
+                if tunnel.isConnected { ddi.pubMount() }
+                else { startTunnelAfterPendingLocationCommands(showErrorUI: false) }
+            }
+        case .connect:
+            guard paused else { fail("Le réseau a changé pendant la connexion."); return }
+            if ddi.coolisMounted || LocationSimulationSession.isOpen { send() }
+            else if Date() > deadline { fail("Tunnel ou DDI indisponible. Vérifie que Clash Mi est connecté et le mode développeur activé.") }
+        case .apply:
+            if Date() > deadline { timedOut = true }
+        case .restore:
+            if stable(mobileOnly) {
+                guard LocationSimulationSession.isOpen else { fail("La session locale est fermée. Refais la pause avec Clash Mi actif."); return }
+                GHSTXMobileMaintenance.set(enabled: true, held: false)
+                phase = .verify
+                deadline = Date().addingTimeInterval(25)
+            }
+        case .verify:
+            guard mobileOnly else { fail("Le réseau mobile a changé."); return }
+            if Date() > deadline { fail("Aucune réponse de la session après le retour des données. Vérifie dans Plans puis réessaie.") }
+        default: break
         }
     }
     private func send() {
-        guard !sent else { return }
-        sent = true
-        phase = .applying
-        deadline = Date().addingTimeInterval(40)
+        guard !pending, paused else { return }
+        pending = true
+        phase = .apply
+        deadline = Date().addingTimeInterval(45)
         let id = token
-        UserDefaults.standard.removeObject(forKey:"ghstx.lastMobileError")
+        UserDefaults.standard.removeObject(forKey: "ghstx.lastMobileError")
         let ticket = GHSTXCommand(point) { ok in
-            if ok { accepted() }
+            pending = false
+            if ok { accepted(); pointAccepted = true }
             guard token == id else { return }
             guard ok else {
-                let detail = UserDefaults.standard.string(forKey:"ghstx.lastMobileError") ?? "Commande indisponible."
-                let hint = detail.contains("code 3") ? " La connexion au service de jumelage a échoué." : (directOnly ? " Le DDI doit déjà être chargé pour l’essai direct." : "")
-                fail(detail + hint)
+                let detail = UserDefaults.standard.string(forKey: "ghstx.lastMobileError") ?? "Commande indisponible."
+                fail(detail + " Vérifie le jumelage, le mode développeur et le profil Clash Mi.")
                 return
             }
-            if mobileOnly && !offline { verify() } else { phase = .restore }
+            stableSince = nil
+            phase = .restore
         }
-        NotificationCenter.default.post(name:GHSTXCommand.channel,object:ticket)
+        NotificationCenter.default.post(name: GHSTXCommand.channel, object: ticket)
         if !ticket.received { ticket.finish(false) }
-    }
-    private func verify() {
-        phase = .checking
-        deadline = Date().addingTimeInterval(25)
-        let id = token
-        let p = point
-        LocationSimulationCommandQueue.shared.async {
-            let ok = ghstxCheckOpenSession(p.latitude,p.longitude)
-            DispatchQueue.main.async {
-                guard token == id else { return }
-                guard ok && mobileOnly else { fail("La session mobile n’a pas pu être confirmée."); return }
-                phase = .done
-            }
-        }
     }
 }
 
-// Inspect once, then release the monitor. A later change must not start a competing
-// handshake while the user is applying a point.
+// Automatic setup only on an associated Wi-Fi path; never compete with the mobile sheet.
 func ghstxStartOnWiFi() {
     let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
     monitor.pathUpdateHandler = { path in
         monitor.pathUpdateHandler = nil
         monitor.cancel()
-        guard path.status == .satisfied, !LocationSimulationSession.isOpen,
-              !LocationSimulationSession.isMaintained else { return }
-        startTunnelInBackground(showErrorUI:false)
+        guard path.status == .satisfied, !GHSTXMobileMaintenance.state.enabled,
+              !LocationSimulationSession.isOpen, !LocationSimulationSession.isMaintained else { return }
+        startTunnelInBackground(showErrorUI: false)
     }
-    monitor.start(queue:.main)
+    monitor.start(queue: .main)
 }

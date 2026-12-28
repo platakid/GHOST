@@ -1,0 +1,15 @@
+# Local-only developer connection. No remote proxy or traffic relay.
+mode: rule
+proxies: []
+tun:
+  enable: true
+  stack: gvisor
+  auto-route: true
+  loopback-address:
+    - 10.7.0.1
+  route-address:
+    - 10.7.0.1/32
+    - 172.19.0.0/30
+    - fd07:7:7::/64
+rules:
+  - MATCH,DIRECT
