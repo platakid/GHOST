@@ -1,4 +1,4 @@
-# GHSTX 0.5.3 beta — validation
+# GHSTX 0.5.4 beta — validation
 This source archive replaces the existing root files. It is not a signed IPA.
 The pinned upstream engine, map UI, saved places, GPX handling, route playback
 and existing simulator QA are retained. GHSTX.conf is obsolete and may be
@@ -14,7 +14,7 @@ removed from the repository; it is no longer downloaded, linked, or bundled.
 ## Codemagic
 Upload the root files into a test branch of your repository, replacing matching
 files. Run the existing ghstx-ios workflow. Review the simulator QA, device
-build log, and generated GHSTX-0.5.3-unsigned.ipa. Sign with your usual trusted
+build log, and generated GHSTX-0.5.4-unsigned.ipa. Sign with your usual trusted
 method. Keep private signing data and pairing files out of the repo.
 
 ## Physical-device checks (your own test phone)
@@ -33,3 +33,26 @@ method. Keep private signing data and pairing files out of the repo.
 The local-address profile contains no remote proxy or account credentials.
 Network indicators report observed route availability, not the radio switch itself.
 No claim of compatibility with every iOS release is made.
+
+## 0.5.4 hotfix — reported "Commande indisponible"
+The 0.5.3 screen could complete a request as failed immediately after posting a
+SwiftUI notification, before the engine had acknowledged it. The new command
+is delivered for at most eight seconds before acceptance. Once claimed, it is
+never delivered again. A completion is single-shot, and a finished request
+cannot be accepted later. Missing pairing, busy engine, invalid coordinate, no
+internal acknowledgement, and native command failure now have distinct results.
+The manual setup retry uses Wi-Fi only; on cellular use the mobile guide. Beta
+diagnostics are enabled in engine Settings > Logs. Never share pairing files
+or signing information; share only relevant error lines.
+
+The original 0.5.3 Clash Mi profile and cellular pause sequence are unchanged.
+An active VPN indicator does not establish that the developer endpoint accepts
+connections. If a native connection error persists after the pause, verify
+the same profile and iOS device support; collect the diagnostic log.
+
+Validation in this workspace: Python patch compilation and application to
+the same pinned partial upstream fixture, YAML/plist checks, and archive
+integrity. The existing simulator QA includes acknowledgement/duplicate
+completion invariants on the next Codemagic build. Xcode and the physical
+iPhone were unavailable; this hotfix's runtime behavior has not been built
+or confirmed here.

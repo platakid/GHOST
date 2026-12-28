@@ -1,6 +1,6 @@
-# GHSTX 0.5.3 — iPhone
+# GHSTX 0.5.4 — iPhone
 
-Dépose les fichiers extraits à la racine du dépôt puis lance ghstx-ios dans Codemagic. Le fichier à signer est GHSTX-0.5.3-unsigned.ipa. La version iPhone utilise iOS 17.4 au minimum. Le simulateur teste l'interface seule. Le moteur natif s'ajoute pendant la compilation iPhone.
+Dépose les fichiers extraits à la racine du dépôt puis lance ghstx-ios dans Codemagic. Le fichier à signer est GHSTX-0.5.4-unsigned.ipa. La version iPhone utilise iOS 17.4 au minimum. Le simulateur teste l'interface seule. Le moteur natif s'ajoute pendant la compilation iPhone.
 
 ## Données mobiles (bêta)
 1. Installe Clash Mi depuis https://apps.apple.com/app/clash-mi/id6744321968. Dans GHSTX, Menu > Clash Mi, partage le profil GHSTX-clash.yaml vers Fichiers; importe et sélectionne ce profil dans Clash Mi, puis connecte le VPN. Désactive l’ancien tunnel WireGuard et tout autre VPN.
@@ -24,3 +24,10 @@ Projet d'origine https://github.com/truongkma/t-location/tree/23e2fdd1c8785b81b1
 
 
 Dans les versions antérieures, le composant WireGuard local provenait de https://github.com/SideStore/em_proxy/releases/tag/v0.9.3 sous licence AGPL. L’ancien profil reprenait keys/emp.conf de cette version, sans directive DNS. Le fonctionnement sur iOS 27.2.1 et la durée en arrière-plan ne sont pas vérifiés.
+
+## Correctif 0.5.4
+Les commandes attendent maintenant l'accusé de réception du moteur et ne sont
+plus rejetées immédiatement après l'envoi. Les erreurs de jumelage, moteur
+occupé, réception et tunnel sont différenciées. Sur données mobiles, passe par
+le guide au lieu de Retry dans Connexion GPS. Les journaux du moteur sont
+disponibles dans ses réglages; ne transmets ni jumelage ni secrets.

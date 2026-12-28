@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// GHSTX 0.5.3, modified 2026-12-11. See NOTICE.md.
+// GHSTX 0.5.4, modified 2026-12-11. See NOTICE.md.
 import UIKit
 import MapKit
 import CoreLocation
@@ -233,11 +233,11 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
         requestID = key
         queued = true
         showStatus("Commande en cours…")
-        let ticket = GHSTXCommand(p){[weak self] ok in
+        let ticket = GHSTXCommand(p){[weak self] ok, reason in
             guard let self = self, self.requestID == key else {return}
             self.queued = false
             self.requestID = nil
-            guard ok else {self.showStatus("Commande refusée · vérifie la connexion");return}
+            guard ok else {self.showStatus(reason ?? "Commande refusée · vérifie la connexion");return}
             if let p = p {
                 self.record(p)
                 self.showStatus("Point accepté par le moteur · vérifie dans Plans")
@@ -248,8 +248,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
                 self.showStatus("Arrêt confirmé par le moteur · vérifie dans Plans")
             }
         }
-        NotificationCenter.default.post(name:GHSTXCommand.channel,object:ticket)
-        if !ticket.received {ticket.finish(false)}
+        ticket.submit()
         DispatchQueue.main.asyncAfter(deadline:.now()+30){[weak self] in
             guard let self = self,self.requestID == key else {return}
             self.requestID = nil
@@ -937,7 +936,7 @@ final class Studio: UIViewController, MKMapViewDelegate, UISearchBarDelegate, UI
             }
         }
         drawer.group("À propos")
-        drawer.row("info.circle","GHSTX 0.5.3","TLocation 1.6.0 · AGPL-3.0"){[weak self] in self?.alert("Moteur TLocation par truongkma, dérivé de StikDebug. Licence AGPL-3.0 incluse. La position renvoyée par iOS peut être simulée.")}
+        drawer.row("info.circle","GHSTX 0.5.4","TLocation 1.6.0 · AGPL-3.0"){[weak self] in self?.alert("Moteur TLocation par truongkma, dérivé de StikDebug. Licence AGPL-3.0 incluse. La position renvoyée par iOS peut être simulée.")}
         present(drawer,animated:true)
     }
 
@@ -1150,10 +1149,17 @@ extension Studio {
         let a = Point(latitude:45.5017,longitude:-73.5673)
         let b = Point(latitude:45.504,longitude:-73.566)
         var calls = 0
-        let signal = GHSTXCommand(a) { _ in calls += 1 }
+        let signal = GHSTXCommand(a) { _, _ in calls += 1 }
         signal.finish(true)
         signal.finish(false)
         precondition(calls == 1)
+        precondition(!signal.claim())
+        let waiting = GHSTXCommand(a) { _, _ in calls += 1 }
+        precondition(waiting.claim())
+        precondition(!waiting.claim())
+        waiting.finish(true)
+        waiting.finish(false)
+        precondition(calls == 2)
         if phase == "restore" {
             precondition(remembered?.latitude == a.latitude)
             changePanel()
@@ -1403,19 +1409,46 @@ final class GHSTXStops:UITableViewController {
 }
 
 
+// All delivery and completion methods run on the main thread.
+// A pending request is retried only until the engine claims it. A claimed
+// request cannot be executed twice, and a finished request cannot arrive late.
 final class GHSTXCommand {
     static let channel = Notification.Name("ca.ghstx.locationCommand")
-    let point:Point?
-    var received = false
-    private var completion:((Bool)->Void)?
-    init(_ point:Point?, completion:@escaping (Bool)->Void) {
+    let point: Point?
+    private(set) var received = false
+    private var completion: ((Bool, String?) -> Void)?
+    var waitingReason: String?
+    var isAwaitingAcceptance: Bool { !received && completion != nil }
+    init(_ point: Point?, completion: @escaping (Bool, String?) -> Void) {
         self.point = point
         self.completion = completion
     }
-    func finish(_ success:Bool) {
+    @discardableResult
+    func claim() -> Bool {
+        guard isAwaitingAcceptance else { return false }
+        received = true
+        return true
+    }
+    func submit() {
+        let deadline = Date().addingTimeInterval(8)
+        deliver(until: deadline)
+    }
+    private func deliver(until deadline: Date) {
+        guard isAwaitingAcceptance else { return }
+        NotificationCenter.default.post(name: Self.channel, object: self)
+        guard isAwaitingAcceptance else { return }
+        if Date() >= deadline {
+            finish(false, reason: waitingReason ?? "Moteur non joignable : aucun accusé de réception interne (avant le GPS). Ferme et rouvre GHSTX.")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            self.deliver(until: deadline)
+        }
+    }
+    func finish(_ success: Bool, reason: String? = nil) {
         let callback = completion
         completion = nil
-        callback?(success)
+        callback?(success, reason)
     }
 }
 

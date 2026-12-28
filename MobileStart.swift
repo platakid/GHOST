@@ -129,7 +129,7 @@ struct MobileStart: View {
                     Image(systemName: "antenna.radiowaves.left.and.right").font(.title)
                     Text("GHSTX").font(.caption.bold()).tracking(2)
                     Spacer()
-                    Button("Fermer") { dismiss() }.disabled(pending || phase == .connect || phase == .restore || phase == .verify)
+                    Button("Fermer") { dismiss() }.buttonStyle(.bordered).foregroundStyle(Color.primary).disabled(pending || phase == .connect || phase == .restore || phase == .verify)
                 }.foregroundStyle(.mint)
                 Text(title).font(.largeTitle.bold())
                 Text(String(format: "%.6f, %.6f", point.latitude, point.longitude)).font(.body.monospacedDigit())
@@ -251,20 +251,19 @@ struct MobileStart: View {
         deadline = Date().addingTimeInterval(45)
         let id = token
         UserDefaults.standard.removeObject(forKey: "ghstx.lastMobileError")
-        let ticket = GHSTXCommand(point) { ok in
+        let ticket = GHSTXCommand(point) { ok, reason in
             pending = false
             if ok { accepted(); pointAccepted = true }
             guard token == id else { return }
             guard ok else {
-                let detail = UserDefaults.standard.string(forKey: "ghstx.lastMobileError") ?? "Commande indisponible."
-                fail(detail + " Vérifie le jumelage, le mode développeur et le profil Clash Mi.")
+                let detail = reason ?? UserDefaults.standard.string(forKey: "ghstx.lastMobileError") ?? "Le moteur n’a pas fourni de détail."
+                fail(detail)
                 return
             }
             stableSince = nil
             phase = .restore
         }
-        NotificationCenter.default.post(name: GHSTXCommand.channel, object: ticket)
-        if !ticket.received { ticket.finish(false) }
+        ticket.submit()
     }
 }
 
@@ -277,6 +276,25 @@ func ghstxStartOnWiFi() {
         guard path.status == .satisfied, !GHSTXMobileMaintenance.state.enabled,
               !LocationSimulationSession.isOpen, !LocationSimulationSession.isMaintained else { return }
         startTunnelInBackground(showErrorUI: false)
+    }
+    monitor.start(queue: .main)
+}
+
+
+// Manual setup retry must not try a cellular handshake before the user
+// has completed the guided pause.
+func ghstxRetryOnWiFi(onUnavailable: @escaping () -> Void) {
+    let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
+    monitor.pathUpdateHandler = { path in
+        monitor.pathUpdateHandler = nil
+        monitor.cancel()
+        guard path.status == .satisfied, !GHSTXMobileMaintenance.state.enabled,
+              !LocationSimulationSession.isOpen, !LocationSimulationSession.isMaintained else {
+            onUnavailable()
+            return
+        }
+        markTunnelDisconnected()
+        startTunnelAfterPendingLocationCommands()
     }
     monitor.start(queue: .main)
 }

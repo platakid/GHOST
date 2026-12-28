@@ -1,6 +1,6 @@
 workflows:
   ghstx-ios:
-    name: GHSTX 0.5.3 - Clash Mi mobile beta
+    name: GHSTX 0.5.4 - Clash Mi mobile beta
     instance_type: mac_mini_m2
     max_build_duration: 50
     environment:
@@ -15,7 +15,7 @@ workflows:
           import plistlib
           p=plistlib.load(open("Info.plist","rb"))
           assert p["UIApplicationSceneManifest"]["UISceneConfigurations"]["UIWindowSceneSessionRoleApplication"][0]["UISceneDelegateClassName"]=="GHSTXSceneDelegate"
-          assert p["CFBundleVersion"]=="8"
+          assert p["CFBundleVersion"]=="9"
           PY
           APP=Simulator/GHSTX.app
           mkdir -p "$APP"
@@ -187,7 +187,7 @@ workflows:
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath "$PWD/NativeBuild" ONLY_ACTIVE_ARCH=NO ARCHS=arm64 \
             CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" \
-            IPHONEOS_DEPLOYMENT_TARGET=17.4 MARKETING_VERSION=0.5.3 CURRENT_PROJECT_VERSION=8 \
+            IPHONEOS_DEPLOYMENT_TARGET=17.4 MARKETING_VERSION=0.5.4 CURRENT_PROJECT_VERSION=9 \
             build | tee QA/build.log
           APP=Payload/GHSTX.app
           mkdir -p Payload
@@ -211,11 +211,11 @@ workflows:
           PY
           xcrun lipo -verify_arch arm64 "$APP/TLocation"
           xcrun dwarfdump --uuid "$APP/TLocation" > QA/build-uuid.txt
-          zip -qr GHSTX-0.5.3-unsigned.ipa Payload
-          unzip -t GHSTX-0.5.3-unsigned.ipa
-          shasum -a 256 GHSTX-0.5.3-unsigned.ipa > GHSTX.sha256
+          zip -qr GHSTX-0.5.4-unsigned.ipa Payload
+          unzip -t GHSTX-0.5.4-unsigned.ipa
+          shasum -a 256 GHSTX-0.5.4-unsigned.ipa > GHSTX.sha256
     artifacts:
-      - GHSTX-0.5.3-unsigned.ipa
+      - GHSTX-0.5.4-unsigned.ipa
       - GHSTX.sha256
       - GHSTX-sources.zip
       - QA/*

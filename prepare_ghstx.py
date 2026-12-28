@@ -54,23 +54,35 @@ edit(src/'Views/RootView.swift',[
 anchor='        .onReceive(NotificationCenter.default.publisher(for: .simulateLocationRequested))'
 edit(src/'Views/MapSelectionView.swift',[
 (anchor,'''        .onReceive(NotificationCenter.default.publisher(for: GHSTXCommand.channel)) { notification in
-            guard let command = notification.object as? GHSTXCommand, !command.received else {return}
-            command.received = true
-            guard pairingExists, !isBusy, !isReturningToRealLocation else {
-                command.finish(false)
+            guard let command = notification.object as? GHSTXCommand, command.isAwaitingAcceptance else {return}
+            guard pairingExists else {
+                if command.claim() { command.finish(false, reason: "Jumelage introuvable par le moteur. Importe le fichier dans Connexion GPS.") }
+                return
+            }
+            guard !isBusy, !isReturningToRealLocation else {
+                command.waitingReason = "Le moteur termine une autre commande. Attends quelques secondes puis réessaie."
                 return
             }
             if let point = command.point {
-                guard usable(point) else {command.finish(false);return}
-                simulate(at:point, ghstxResult:{command.finish($0)})
+                guard usable(point) else {
+                    if command.claim() { command.finish(false, reason: "Coordonnées invalides.") }
+                    return
+                }
+                guard command.claim() else {return}
+                simulate(at:point, ghstxResult:{command.finish($0, reason:$1)})
             } else {
-                clear(onFailure:{command.finish(false)},onCleared:{command.finish(true)})
+                guard command.claim() else {return}
+                clear(onFailure:{command.finish(false, reason: UserDefaults.standard.string(forKey:"ghstx.lastMobileError"))},onCleared:{command.finish(true)})
             }
         }
 '''+anchor),
-('private func simulate(at target: CLLocationCoordinate2D?) {','private func simulate(at target: CLLocationCoordinate2D?, ghstxResult: ((Bool)->Void)? = nil) {'),
-('operation: { locationUpdateCode(for: coord) }','operation: { locationUpdateCode(for: coord) },\n            onFailure: {ghstxResult?(false)}'),
-('            BackgroundLocationManager.shared.requestStart()','            BackgroundLocationManager.shared.requestStart()\n            ghstxResult?(true)')])
+('private func simulate(at target: CLLocationCoordinate2D?) {','private func simulate(at target: CLLocationCoordinate2D?, ghstxResult: ((Bool, String?)->Void)? = nil) {'),
+('        guard pairingExists, let coord = target, !isBusy else { return }','''        guard pairingExists, let coord = target, !isBusy else {
+            ghstxResult?(false, "Le moteur a refusé la commande avant le GPS : jumelage, coordonnées ou opération en cours.")
+            return
+        }'''),
+('operation: { locationUpdateCode(for: coord) }','operation: { locationUpdateCode(for: coord) },\n            onFailure: {ghstxResult?(false, UserDefaults.standard.string(forKey:"ghstx.lastMobileError"))}'),
+('            BackgroundLocationManager.shared.requestStart()','            BackgroundLocationManager.shared.requestStart()\n            ghstxResult?(true, nil)')])
 edit(src/'Views/SettingsView.swift',[('                SigningRenewSection()','                // Signing is handled outside GHSTX.')])
 shutil.copyfile(BASE/'Ghost.swift',src/'GHSTXStudio.swift')
 shutil.copyfile(BASE/'NOTICE.md',root/'NOTICE.md')
@@ -86,7 +98,7 @@ text=project.read_text()
 assert 'PBXFileSystemSynchronizedRootGroup' in text
 text=text.replace('INFOPLIST_KEY_CFBundleDisplayName = TLocation;', 'INFOPLIST_KEY_CFBundleDisplayName = GHSTX;')
 text=text.replace('PRODUCT_BUNDLE_IDENTIFIER = vn.truongkma.tlocation;', 'PRODUCT_BUNDLE_IDENTIFIER = ca.ghost.routestudio;')
-text=text.replace('SWIFT_VERSION = 5.0;', 'SWIFT_VERSION = 5.0;\n\t\t\t\tOTHER_SWIFT_FLAGS = "$(inherited) -D GHSTX_DEVICE -D GHSTX_CELL";')
+text=text.replace('SWIFT_VERSION = 5.0;', 'SWIFT_VERSION = 5.0;\n\t\t\t\tOTHER_SWIFT_FLAGS = "$(inherited) -D GHSTX_DEVICE -D GHSTX_CELL -D TLOCATION_LOGS";')
 project.write_text(text)
 
 
@@ -141,7 +153,9 @@ edit(src/'Views/MapSelectionView.swift',[
             GHSTXMobileMaintenance.set(enabled: false, held: false)
             onCleared?()''')])
 edit(src/'Views/MapSelectionView.swift',[("                    onFailure?()\n                    pendingAlert = .message(title: errorTitle", """                    let steps: [Int32:String] = [1:"Adresse",2:"Jumelage",3:"Tunnel",9:"Serveur de développement",10:"Service de localisation",11:"Application du point",12:"Retour GPS"]
-                    let reason = (steps[code] ?? "Commande") + " · code " + String(code)
+                    let step = steps[code] ?? "Commande"
+                    let hint = code == 3 ? " · Vérifie que Clash Mi reste connecté après la coupure des données." : ""
+                    let reason = step + " · code " + String(code) + hint
                     UserDefaults.standard.set(reason,forKey:"ghstx.lastMobileError")
                     let guidedMobile = GHSTXMobileMaintenance.state.held
                     onFailure?()
@@ -162,7 +176,7 @@ edit(rootView,[('            startTunnelInBackground(showErrorUI: false)\n      
             }''','            // DDI readiness is evaluated after tunnel startup and file download.'),
 ('        startTunnelAfterPendingLocationCommands()\n        MountingProgress.shared.checkforMounted()', '        startTunnelAfterPendingLocationCommands()')])
 edit(only('TunnelManager.swift'),[('            isConnected = false\n            handleStartFailure', '''            isConnected = false
-            NotificationCenter.default.post(name: .ghstxDeviceFailure, object: "Tunnel : " + error.localizedDescription)
+            NotificationCenter.default.post(name: .ghstxDeviceFailure, object: "Tunnel · code " + String(error.code) + " : " + error.localizedDescription)
             handleStartFailure''')])
 mount=only('MountingProgress.swift')
 original=mount.read_text()
@@ -226,3 +240,11 @@ s=p.read_text().replace('LocalDevVPN', 'Clash Mi')
 s=s.replace('Confirm Wi-Fi and Clash Mi are both connected.', 'Confirm the GHSTX profile in Clash Mi; use the mobile guide if Wi-Fi is off.')
 s=s.replace('Confirm Wi-Fi and Clash Mi are connected.', 'Confirm the GHSTX profile in Clash Mi; use the mobile guide if Wi-Fi is off.')
 p.write_text(s)
+
+# Route manual setup retries through the Wi-Fi-only gate; cellular uses the wizard.
+edit(rootView,[('''        connectionIssue = nil
+        markTunnelDisconnected()
+        startTunnelAfterPendingLocationCommands()''', '''        connectionIssue = nil
+        ghstxRetryOnWiFi {
+            connectionIssue = "Sur données mobiles, utilise le guide du menu GHSTX. Si une session est déjà active, rétablis le GPS réel avant de reconnecter."
+        }''')])

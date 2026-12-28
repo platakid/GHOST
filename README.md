@@ -1,6 +1,6 @@
-# GHSTX 0.5.3 – iPhone (mobile beta)
+# GHSTX 0.5.4 – iPhone (mobile beta)
 
-The native iPhone build uses the pinned TLocation engine and a local Clash Mi profile. See [the installation and mobile-data guide](NOTICE.md) for steps, troubleshooting and safety notes. The existing Codemagic `ghstx-ios` workflow builds GHSTX-0.5.3-unsigned.ipa; the device build requires valid signing and physical-device testing. The older WireGuard profile is not used by this build.
+The native iPhone build uses the pinned TLocation engine and a local Clash Mi profile. See [the installation and mobile-data guide](NOTICE.md) for steps, troubleshooting and safety notes. The existing Codemagic `ghstx-ios` workflow builds GHSTX-0.5.4-unsigned.ipa; the device build requires valid signing and physical-device testing. The older WireGuard profile is not used by this build.
 
 The following describes the historical 0.1 preview, not the current native build.
 
